@@ -118,3 +118,22 @@ button { font: inherit; cursor: pointer; }
 .fx-progress-bar i { display: block; height: 100%; background: #e8e8e8; }
 .fx-progress button { background: none; border: 1px solid #333; color: #aaa; padding: 3px 8px; font-size: 10px; letter-spacing: .12em; }
 .fx-progress button:hover { color: #fff; border-color: #666; }
+
+/* ---------- frames / comments ---------- */
+.fx-frame { position: absolute; background: color-mix(in srgb, var(--fc) 16%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--fc) 70%, transparent); pointer-events: none; }
+.fx-frame.sel { box-shadow: 0 0 0 1px #d8d8d8; }
+.fx-frame-head { position: relative; height: 26px; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: color-mix(in srgb, var(--fc) 55%, transparent); color: #e4e4e4; font-size: 11px; letter-spacing: .06em; cursor: grab; pointer-events: auto; }
+.fx-frame-head:active { cursor: grabbing; }
+.fx-frame-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-frame-title-input { flex: 1; min-width: 0; height: 18px; padding: 0 4px; background: #000; border: 0; outline: 1px solid #fff; color: #fff; font: inherit; }
+.fx-frame-colors { margin-left: auto; display: flex; gap: 4px; }
+.fx-frame-colors i { width: 10px; height: 10px; box-shadow: 0 0 0 1px #000; cursor: pointer; }
+.fx-frame-colors i.on { box-shadow: 0 0 0 1px #fff; }
+.fx-frame-text { padding: 8px 10px; color: #b9b9b9; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; pointer-events: auto; max-height: calc(100% - 26px); overflow: hidden; width: fit-content; max-width: 100%; min-width: 60%; min-height: 24px; }
+.fx-frame-text.empty { color: #555; font-style: italic; }
+.fx-frame-text-input { position: relative; display: block; width: calc(100% - 12px); height: calc(100% - 38px); margin: 6px; padding: 6px; resize: none; background: rgba(0,0,0,.75); border: 0; outline: 1px solid #fff; color: #eee; font: inherit; font-size: 11px; line-height: 1.5; pointer-events: auto; }
+.fx-frame-resize { position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; pointer-events: auto; background: linear-gradient(135deg, transparent 50%, color-mix(in srgb, var(--fc) 90%, #fff 10%) 50%); }
+
+/* ---------- minimap ---------- */
+.fx-minimap { position: absolute; right: 10px; bottom: 28px; z-index: 6; background: rgba(8,8,8,.88); box-shadow: 0 0 0 1px #262626; cursor: pointer; }
+.fx-minimap-view { fill: rgba(255,255,255,.06); stroke: #cfcfcf; stroke-width: 1; }

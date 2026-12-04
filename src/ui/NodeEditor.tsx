@@ -4,7 +4,9 @@ import { runtime } from '../engine/stage';
 import type { GNode, PortType, RampStop } from '../engine/types';
 import { useStore } from '../store';
 import { BoolField, ColorField, NumField, RampField, SelectField } from './controls';
-import { CAT_COLOR, HEAD, TYPE_COLOR, W, layoutNode, type Layout } from './layout';
+import { CAT_COLOR, HEAD, TYPE_COLOR, W, graphBounds, layoutNode, nodesInFrames, type Layout } from './layout';
+import { FrameView } from './Frames';
+import { Minimap } from './Minimap';
 
 interface Conn { id: string; port: string; dir: 'in' | 'out'; type: PortType; x: number; y: number }
 
@@ -139,13 +141,14 @@ function AddMenu({ x, y, onPick, onClose }: { x: number; y: number; onPick: (typ
   const items = DEF_LIST.filter((d) => !(d.type === 'output' && hasOutput))
     .filter((d) => d.title.toLowerCase().includes(ql) || d.cat.toLowerCase().includes(ql));
   const cats = ['Emitter', 'Modifier', 'Render', 'Value', 'Output'];
+  const showFrame = !ql || 'frame comment group layout note'.includes(ql) || ql.split(' ').some((w) => w && 'frame comment group layout note'.includes(w));
   return (
     <div className="fx-menu" style={{ left: x, top: y }} onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
       <input
         autoFocus placeholder="add node…" value={q} onChange={(e) => setQ(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Escape') onClose();
-          if (e.key === 'Enter' && items[0]) onPick(items[0].type);
+          if (e.key === 'Enter') { if (items[0]) onPick(items[0].type); else if (showFrame) onPick('__frame'); }
         }}
       />
       <div className="fx-menu-list">
@@ -159,6 +162,12 @@ function AddMenu({ x, y, onPick, onClose }: { x: number; y: number; onPick: (typ
             </div>
           );
         })}
+        {showFrame && (
+          <div>
+            <div className="fx-menu-cat"><i style={{ background: '#5b4a2e' }} />Layout</div>
+            <button onClick={() => onPick('__frame')}>Frame / Comment</button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -176,6 +185,15 @@ export function NodeEditor() {
   const [menu, setMenu] = useState<{ x: number; y: number; gx: number; gy: number } | null>(null);
   /** box selection rectangle in graph coordinates */
   const [box, setBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [showMap, setShowMap] = useState(() => { try { return localStorage.getItem('fxlab.minimap') !== '0'; } catch { return true; } });
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = wrap.current!;
+    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => { try { localStorage.setItem('fxlab.minimap', showMap ? '1' : '0'); } catch { /* ignore */ } }, [showMap]);
   const mouse = useRef({ x: 0, y: 0 });
 
   const layouts = useMemo(() => new Map(graph.nodes.map((n) => [n.id, layoutNode(n)])), [graph.nodes]);
@@ -199,12 +217,9 @@ export function NodeEditor() {
   useLayoutEffect(() => {
     const g = useStore.getState().graph;
     const el = wrap.current;
-    if (!el || !g.nodes.length) return;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const n of g.nodes) {
-      const l = layoutNode(n);
-      x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x + W); y1 = Math.max(y1, n.y + l.h);
-    }
+    const b = graphBounds(g);
+    if (!el || !b) return;
+    const { x0, y0, x1, y1 } = b;
     const w = el.clientWidth, h = el.clientHeight, pad = 50;
     const k = Math.max(0.2, Math.min(1, (w - pad * 2) / (x1 - x0), (h - pad * 2) / (y1 - y0)));
     setView({ k, x: (w - (x1 - x0) * k) / 2 - x0 * k, y: Math.max(pad * 0.6, (h - (y1 - y0) * k) / 2) - y0 * k });
@@ -242,6 +257,13 @@ export function NodeEditor() {
         if (s.copy(s.selected)) { e.preventDefault(); s.removeNodes(s.selected); }
       }
       else if (mod && e.key.toLowerCase() === 'v') { e.preventDefault(); s.paste(pastePoint()); }
+      else if (mod && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        const nodes = s.selected.filter((id) => s.graph.nodes.some((n) => n.id === id));
+        if (nodes.length) s.addFrame({ around: nodes });
+        else { const p = pastePoint(); s.addFrame({ x: p.x, y: p.y }); }
+      }
+      else if (!mod && e.key.toLowerCase() === 'm') setShowMap((v) => !v);
       else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? s.redo() : s.undo(); }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); s.redo(); }
       else if (e.key === 'Home' || (!mod && e.key.toLowerCase() === 'f')) s.fit();
@@ -300,16 +322,44 @@ export function NodeEditor() {
     if (!ids.includes(id)) { ids = e.shiftKey ? [...ids, id] : [id]; s.select(ids); }
     else if (e.shiftKey) { s.select(ids.filter((i) => i !== id)); return; }
     s.snapshot();
+    // selected frames carry the nodes that sit inside them
+    const g = s.graph;
+    const frameIds = ids.filter((i) => g.frames?.some((f) => f.id === i));
+    const nodeIds = [...new Set([...ids.filter((i) => g.nodes.some((n) => n.id === i)), ...nodesInFrames(g, frameIds)])];
     let lx = e.clientX, ly = e.clientY;
     const mv = (ev: PointerEvent) => {
       const k = viewRef.current.k;
       const dx = (ev.clientX - lx) / k, dy = (ev.clientY - ly) / k;
       lx = ev.clientX; ly = ev.clientY;
-      useStore.getState().moveNodes(ids, dx, dy);
+      if (frameIds.length) useStore.getState().moveFrames(frameIds, nodeIds, dx, dy);
+      else useStore.getState().moveNodes(nodeIds, dx, dy);
     };
     const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
     window.addEventListener('pointermove', mv);
     window.addEventListener('pointerup', up);
+  }, []);
+
+  const onFrameResize = useCallback((e: React.PointerEvent, id: string) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const s = useStore.getState();
+    const f = s.graph.frames?.find((x) => x.id === id);
+    if (!f) return;
+    s.snapshot();
+    s.select([id]);
+    const sx = e.clientX, sy = e.clientY, w0 = f.w, h0 = f.h;
+    const mv = (ev: PointerEvent) => {
+      const k = viewRef.current.k;
+      useStore.getState().updateFrame(id, { w: w0 + (ev.clientX - sx) / k, h: h0 + (ev.clientY - sy) / k });
+    };
+    const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
+    window.addEventListener('pointermove', mv);
+    window.addEventListener('pointerup', up);
+  }, []);
+
+  const centerOn = useCallback((gx: number, gy: number) => {
+    const el = wrap.current!;
+    setView((v) => ({ ...v, x: el.clientWidth / 2 - gx * v.k, y: el.clientHeight / 2 - gy * v.k }));
   }, []);
 
   const onSockDown = useCallback((e: React.PointerEvent, id: string, port: string, dir: 'in' | 'out', type: PortType) => {
@@ -385,6 +435,9 @@ export function NodeEditor() {
       }}
     >
       <div className="fx-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+        {(graph.frames ?? []).map((f) => (
+          <FrameView key={f.id} frame={f} selected={selected.includes(f.id)} onHeadDown={onHeadDown} onResizeDown={onFrameResize} />
+        ))}
         <svg className="fx-wires" width="1" height="1">
           {graph.links.map((l) => {
             const a = byId.get(l.from);
@@ -426,13 +479,18 @@ export function NodeEditor() {
         ))}
       </div>
       <div className="fx-hint">
-        <span>RMB / ⇧A add</span><span>⇧/⌘-drag box select</span><span>DBL-CLICK wire cut</span><span>⌫ delete</span><span>⌘C/⌘V copy·paste</span><span>⌘D dup</span><span>F fit</span>
+        <span>RMB / ⇧A add</span><span>⇧/⌘-drag box select</span><span>DBL-CLICK wire cut</span><span>⌫ delete</span><span>⌘C/⌘V copy·paste</span><span>⌘D dup</span><span>⌘G frame</span><span>M map</span><span>F fit</span>
       </div>
+      {showMap && <Minimap graph={graph} view={view} vw={size.w} vh={size.h} onCenter={centerOn} />}
       {menu && (
         <AddMenu
           x={menu.x} y={menu.y}
           onClose={() => setMenu(null)}
-          onPick={(type) => { useStore.getState().addNode(type, menu.gx, menu.gy); setMenu(null); }}
+          onPick={(type) => {
+            if (type === '__frame') useStore.getState().addFrame({ x: menu.gx, y: menu.gy, title: 'Comment' });
+            else useStore.getState().addNode(type, menu.gx, menu.gy);
+            setMenu(null);
+          }}
         />
       )}
     </div>

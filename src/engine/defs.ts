@@ -1,4 +1,4 @@
-import type { GLink, GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
+import type { GFrame, GLink, GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
 
 type Extra = Partial<ParamDef>;
 const F = (key: string, label: string, def: number, min?: number, max?: number, step = 0.01, o: Extra = {}): ParamDef => ({
@@ -143,6 +143,10 @@ const list: NodeDef[] = [
   },
 ];
 
+export const FRAME_COLORS = ['#3a3f47', '#5b4a2e', '#2e4a5b', '#2f5240', '#5b2e3c', '#463466'];
+export const FRAME_MIN_W = 120;
+export const FRAME_MIN_H = 60;
+
 export const DEFS: Record<string, NodeDef> = Object.fromEntries(list.map((d) => [d.type, d]));
 export const DEF_LIST = list;
 
@@ -260,5 +264,24 @@ export function normalizeGraph(g: any): Graph {
     linkIds.add(id);
     links.push({ id, from: from.id, to: to.id, port });
   });
-  return { version: 1, name: typeof g?.name === 'string' ? g.name : 'Untitled', nodes, links };
+  const frames: GFrame[] = [];
+  const frameIds = new Set<string>();
+  for (const f of Array.isArray(g?.frames) ? g.frames : []) {
+    if (!f || typeof f !== 'object') continue;
+    let id = String(f.id ?? '') || 'f' + frames.length;
+    while (frameIds.has(id) || seen.has(id)) id += '_';
+    frameIds.add(id);
+    const num = (v: unknown, d: number) => (Number.isFinite(Number(v)) ? Number(v) : d);
+    frames.push({
+      id,
+      x: num(f.x, 0), y: num(f.y, 0),
+      w: Math.max(FRAME_MIN_W, num(f.w, 300)), h: Math.max(FRAME_MIN_H, num(f.h, 200)),
+      title: typeof f.title === 'string' ? f.title.slice(0, 200) : 'Frame',
+      text: typeof f.text === 'string' ? f.text.slice(0, 5000) : '',
+      color: typeof f.color === 'string' && HEX.test(f.color) ? f.color.toLowerCase() : FRAME_COLORS[0],
+    });
+  }
+  const out: Graph = { version: 1, name: typeof g?.name === 'string' ? g.name : 'Untitled', nodes, links };
+  if (frames.length) out.frames = frames;
+  return out;
 }

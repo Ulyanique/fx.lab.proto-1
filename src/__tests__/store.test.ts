@@ -13,7 +13,7 @@ vi.hoisted(() => {
 import { PRESETS, clone } from '../engine/presets';
 import { HISTORY_LIMIT, extractFragment, hasHistory, useStore } from '../store';
 import type { Graph } from '../engine/types';
-import { layoutNode } from '../ui/layout';
+import { W, layoutNode, nodesInFrames } from '../ui/layout';
 
 const S = () => useStore.getState();
 const outputs = () => S().graph.nodes.filter((n) => n.type === 'output');
@@ -154,5 +154,37 @@ describe('store', () => {
     let prev: Graph | null = null;
     while (prev !== S().graph) { prev = S().graph; S().undo(); undos++; }
     expect(undos - 1).toBe(S().future.length);
+  });
+
+  it('frames: wrap selected nodes, move with their contents, survive undo, delete cleanly', () => {
+    const ids = S().graph.nodes.filter((n) => n.type === 'emitter').slice(0, 2).map((n) => n.id);
+    const fid = S().addFrame({ around: ids, title: 'Fire' });
+    const f = S().graph.frames!.find((x) => x.id === fid)!;
+    for (const id of ids) {
+      const n = S().graph.nodes.find((x) => x.id === id)!;
+      expect(n.x).toBeGreaterThanOrEqual(f.x);
+      expect(n.x + W).toBeLessThanOrEqual(f.x + f.w);
+      expect(n.y + layoutNode(n).h).toBeLessThanOrEqual(f.y + f.h);
+    }
+    const inside = nodesInFrames(S().graph, [fid]);
+    expect(inside).toEqual(expect.arrayContaining(ids));
+    const before = new Map(S().graph.nodes.map((n) => [n.id, n.x]));
+    S().snapshot();
+    S().moveFrames([fid], inside, 100, 0);
+    for (const n of S().graph.nodes) expect(n.x).toBe(before.get(n.id)! + (inside.includes(n.id) ? 100 : 0));
+    S().undo();
+    expect(S().graph.frames!.find((x) => x.id === fid)!.x).toBe(f.x);
+    S().removeNodes([fid]);
+    expect(S().graph.frames ?? []).toHaveLength(0);
+    expect(S().graph.nodes.length).toBe(before.size); // nodes inside stay
+  });
+
+  it('frames: updateFrame enforces a minimum size', () => {
+    const fid = S().addFrame({ x: 0, y: 0 });
+    S().updateFrame(fid, { w: 1, h: 1, text: 'note' });
+    const f = S().graph.frames!.find((x) => x.id === fid)!;
+    expect(f.w).toBeGreaterThanOrEqual(120);
+    expect(f.h).toBeGreaterThanOrEqual(60);
+    expect(f.text).toBe('note');
   });
 });

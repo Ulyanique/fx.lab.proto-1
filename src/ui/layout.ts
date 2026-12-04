@@ -1,5 +1,5 @@
 import { DEFS, isFloatSocket, visibleParams } from '../engine/defs';
-import type { GNode, ParamDef } from '../engine/types';
+import type { GNode, Graph, ParamDef } from '../engine/types';
 
 export const W = 214;
 export const HEAD = 24;
@@ -61,3 +61,27 @@ export const CAT_COLOR: Record<string, string> = {
   Value: '#5f8fd6',
   Output: '#ffffff',
 };
+
+/** Nodes whose box lies entirely inside any of the given frames. */
+export function nodesInFrames(g: Graph, frameIds: string[]): string[] {
+  const frames = (g.frames ?? []).filter((f) => frameIds.includes(f.id));
+  if (!frames.length) return [];
+  return g.nodes
+    .filter((n) => {
+      const h = layoutNode(n).h;
+      return frames.some((f) => n.x >= f.x && n.y >= f.y && n.x + W <= f.x + f.w && n.y + h <= f.y + f.h);
+    })
+    .map((n) => n.id);
+}
+
+/** Bounding box of all nodes and frames in graph space (null for an empty graph). */
+export function graphBounds(g: Graph): { x0: number; y0: number; x1: number; y1: number } | null {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const n of g.nodes) {
+    x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x + W); y1 = Math.max(y1, n.y + layoutNode(n).h);
+  }
+  for (const f of g.frames ?? []) {
+    x0 = Math.min(x0, f.x); y0 = Math.min(y0, f.y); x1 = Math.max(x1, f.x + f.w); y1 = Math.max(y1, f.y + f.h);
+  }
+  return Number.isFinite(x0) ? { x0, y0, x1, y1 } : null;
+}

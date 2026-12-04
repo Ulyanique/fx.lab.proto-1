@@ -1,7 +1,8 @@
 import { create } from 'zustand';
-import { DEFS, defaultParams, normalizeGraph } from './engine/defs';
+import { DEFS, FRAME_COLORS, FRAME_MIN_H, FRAME_MIN_W, defaultParams, normalizeGraph } from './engine/defs';
+import { W as NODE_W, layoutNode } from './ui/layout';
 import { PRESETS, clone } from './engine/presets';
-import type { GLink, GNode, Graph, ParamValue } from './engine/types';
+import type { GFrame, GLink, GNode, Graph, ParamValue } from './engine/types';
 
 const LS_GRAPH = 'fxlab.graph.v1';
 const LS_LIB = 'fxlab.library.v1';
@@ -46,7 +47,7 @@ function persist(key: string, value: unknown): boolean {
 
 /** Keep only selected ids that still exist in the graph. */
 const pruneSelection = (g: Graph, sel: string[]) => {
-  const ids = new Set(g.nodes.map((n) => n.id));
+  const ids = new Set([...g.nodes.map((n) => n.id), ...(g.frames ?? []).map((f) => f.id)]);
   return sel.filter((id) => ids.has(id));
 };
 
@@ -147,6 +148,11 @@ interface Store {
   addNode: (type: string, x: number, y: number) => string;
   removeNodes: (ids: string[]) => void;
   duplicate: (ids: string[]) => void;
+  /** Add a frame; with `around` node ids it's sized to enclose them. Returns the frame id. */
+  addFrame: (opts: { x?: number; y?: number; around?: string[]; title?: string }) => string;
+  updateFrame: (id: string, patch: Partial<Omit<GFrame, 'id'>>) => void;
+  /** Move frames together with the given nodes (typically the nodes inside them). */
+  moveFrames: (frameIds: string[], nodeIds: string[], dx: number, dy: number) => void;
   /** Copy selected nodes to the persistent clipboard; returns how many were copied. */
   copy: (ids: string[]) => number;
   /** Paste the clipboard; if `at` is given the fragment's top-left lands there. Returns pasted ids. */
@@ -208,11 +214,13 @@ export const useStore = create<Store>((set, get) => ({
     const rm = new Set(ids.filter((id) => !SINGLETON_TYPES.has(g.nodes.find((n) => n.id === id)?.type ?? '')));
     if (!rm.size) return;
     get().snapshot();
+    const frames = g.frames?.filter((f) => !rm.has(f.id));
     set((s) => ({
       graph: {
         ...s.graph,
         nodes: s.graph.nodes.filter((n) => !rm.has(n.id)),
         links: s.graph.links.filter((l) => !rm.has(l.from) && !rm.has(l.to)),
+        ...(frames ? { frames } : {}),
       },
       selected: [],
     }));
@@ -223,6 +231,47 @@ export const useStore = create<Store>((set, get) => ({
     get().snapshot();
     set((s) => insertFragment(s.graph, frag, 30, 30));
   },
+  addFrame: ({ x = 0, y = 0, around, title = 'Frame' }) => {
+    const g = get().graph;
+    const id = 'f' + uid().slice(1);
+    let rect = { x, y, w: 360, h: 220 };
+    const inside = around?.length ? g.nodes.filter((n) => around.includes(n.id)) : [];
+    if (inside.length) {
+      const pad = 24, head = 30;
+      const x0 = Math.min(...inside.map((n) => n.x)), y0 = Math.min(...inside.map((n) => n.y));
+      const x1 = Math.max(...inside.map((n) => n.x + NODE_W)), y1 = Math.max(...inside.map((n) => n.y + layoutNode(n).h));
+      rect = { x: x0 - pad, y: y0 - pad - head, w: x1 - x0 + pad * 2, h: y1 - y0 + pad * 2 + head };
+    }
+    const used = new Set((g.frames ?? []).map((f) => f.color));
+    const color = FRAME_COLORS.find((c) => !used.has(c)) ?? FRAME_COLORS[(g.frames?.length ?? 0) % FRAME_COLORS.length];
+    const frame: GFrame = {
+      id, title, text: '', color,
+      x: rect.x, y: rect.y, w: Math.max(FRAME_MIN_W, rect.w), h: Math.max(FRAME_MIN_H, rect.h),
+    };
+    get().snapshot();
+    set((s) => ({ graph: { ...s.graph, frames: [...(s.graph.frames ?? []), frame] }, selected: [id] }));
+    return id;
+  },
+  updateFrame: (id, patch) =>
+    set((s) => ({
+      graph: {
+        ...s.graph,
+        frames: (s.graph.frames ?? []).map((f) => {
+          if (f.id !== id) return f;
+          const n = { ...f, ...patch };
+          n.w = Math.max(FRAME_MIN_W, n.w); n.h = Math.max(FRAME_MIN_H, n.h);
+          return n;
+        }),
+      },
+    })),
+  moveFrames: (frameIds, nodeIds, dx, dy) =>
+    set((s) => ({
+      graph: {
+        ...s.graph,
+        nodes: nodeIds.length ? s.graph.nodes.map((n) => (nodeIds.includes(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n)) : s.graph.nodes,
+        frames: (s.graph.frames ?? []).map((f) => (frameIds.includes(f.id) ? { ...f, x: f.x + dx, y: f.y + dy } : f)),
+      },
+    })),
   copy: (ids) => {
     const frag = extractFragment(get().graph, ids);
     if (!frag.nodes.length) return 0;

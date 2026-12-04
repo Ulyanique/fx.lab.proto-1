@@ -31,6 +31,8 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Select all | `Ctrl/⌘+A` |
 | Copy / cut / paste | `Ctrl/⌘+C` · `Ctrl/⌘+X` · `Ctrl/⌘+V` (pastes under the cursor; works across effects and tabs) |
 | Pan / zoom | Drag empty space (or middle mouse) · mouse wheel |
+| Frame / comment | `Ctrl/⌘+G` wraps the selected nodes in a frame (or adds an empty one under the cursor). It's also in the add menu under *Layout*. Drag the header to move the frame and the nodes inside it. Drag the corner to resize. Double-click the title to rename it, or the body to write a comment. Pick a color while it's selected. `Delete` removes the frame and keeps its nodes |
+| Minimap | Bottom-right corner: click or drag to navigate · `M` toggles it |
 | Delete / duplicate | `Delete`/`Backspace` · `Ctrl/⌘+D` |
 | Undo / redo | `Ctrl/⌘+Z` · `Ctrl/⌘+Shift+Z` or `Ctrl/⌘+Y` |
 | Fit view | `F` or `Home` |

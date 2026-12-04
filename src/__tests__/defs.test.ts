@@ -82,6 +82,28 @@ describe('normalizeGraph', () => {
   });
 });
 
+describe('normalizeGraph frames', () => {
+  it('sanitizes frames and drops the key when there are none', () => {
+    expect(normalizeGraph({ nodes: [] }).frames).toBeUndefined();
+    const g = normalizeGraph({
+      nodes: [{ id: 'a', type: 'value' }],
+      frames: [
+        { id: 'f1', x: '10', y: 5, w: 5, h: 'x', title: 42, text: 'hi', color: 'red' },
+        { id: 'f1', x: 0, y: 0, w: 300, h: 200, title: 'Dup id', color: '#AABBCC' },
+        { id: 'a', title: 'Clashes with node id' },
+        null,
+      ],
+    });
+    expect(g.frames).toHaveLength(3);
+    const [f1, f2, f3] = g.frames!;
+    expect(f1).toMatchObject({ id: 'f1', x: 10, y: 5, w: 120, h: 200, title: 'Frame', text: 'hi' });
+    expect(f1.color).toMatch(/^#[0-9a-f]{6}$/);
+    expect(f2.id).not.toBe('f1');
+    expect(f2.color).toBe('#aabbcc');
+    expect(f3.id).not.toBe('a');
+  });
+});
+
 describe('assertGraphLike', () => {
   it('rejects non-graphs', () => {
     expect(() => assertGraphLike(null)).toThrow();
