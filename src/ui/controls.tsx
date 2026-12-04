@@ -3,8 +3,12 @@ import type { ParamDef, RampStop } from '../engine/types';
 
 const decimals = (step: number) => Math.min(4, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
 
-export function NumField({ def, value, onChange, onStart, linked }: {
+export type KeyState = 'none' | 'anim' | 'key';
+
+export function NumField({ def, value, onChange, onStart, linked, keyState, onKey }: {
   def: ParamDef; value: number; onChange: (v: number) => void; onStart: () => void; linked: boolean;
+  /** keyframe diamond: none = static, anim = animated, key = a key sits at the current time */
+  keyState?: KeyState; onKey?: (e: React.MouseEvent) => void;
 }) {
   const [edit, setEdit] = useState(false);
   const st = useRef<{ x: number; v: number; moved: boolean } | null>(null);
@@ -44,6 +48,14 @@ export function NumField({ def, value, onChange, onStart, linked }: {
       }}
     >
       {!linked && <div className="fx-fill" style={{ width: pct + '%' }} />}
+      {onKey && !linked && (
+        <button
+          className={'fx-key ' + (keyState ?? 'none')}
+          title={keyState === 'key' ? 'Remove the key at the current time' : keyState === 'anim' ? 'Add a key at the current time (shown in the timeline)' : 'Animate: add a key at the current time'}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); onKey(e); }}
+        />
+      )}
       <span className="fx-lbl">{def.label}</span>
       {edit ? (
         <input
@@ -63,7 +75,7 @@ export function NumField({ def, value, onChange, onStart, linked }: {
           }}
         />
       ) : (
-        <span className="fx-val">{linked ? 'linked' : value.toFixed(dec)}</span>
+        <span className={'fx-val' + (keyState && keyState !== 'none' && !linked ? ' anim' : '')}>{linked ? 'linked' : value.toFixed(dec)}</span>
       )}
     </div>
   );

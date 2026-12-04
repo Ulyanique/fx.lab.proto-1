@@ -8,17 +8,87 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { DEFS, RENDER_TYPES, defaultParams } from './defs';
 import { Evaluator } from './evaluator';
 import { getNoiseTile } from './noise';
-import { PARTICLE_FRAG, PARTICLE_VERT, FILM_FRAG, FILM_VERT } from './shaders';
-import { ParticleSystem, type ChainItem } from './sim';
+import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT } from './shaders';
+import { GpuSim, gpuSimSupported } from './gpusim';
+import { GpuSorter } from './gpusort';
+import { SimClient, type SimFrame } from './simclient';
+import { MAX_ADVANCE, MAX_LIGHTS, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
+import { buildZip, type ZipEntry } from '../utils/zip';
 import type { Graph, RampStop } from './types';
 
-export const runtime = {
+const makeRuntime = () => ({
   values: new Map<string, number>(),
   counts: new Map<string, number>(),
   fps: 0,
   total: 0,
   time: 0,
+  /** wall-clock ms the last simulation step took */
+  simMs: 0,
+  simMode: 'worker' as 'worker' | 'main',
+  /** float render targets available → emitters set to GPU run on the GPU */
+  gpuSim: false,
+  /** live particles in GPU layers */
+  gpuTotal: 0,
+  /** gpuTotal is an exact readback (false: estimate from emission bookkeeping) */
+  gpuExact: true,
+});
+/** Live stats of the editor's viewport stage (read by the UI). */
+export const runtime = makeRuntime();
+
+type Freed = { id: string; sig: string; buf: Float32Array };
+
+/** Best container/codec the browser's MediaRecorder supports (WebM in Chromium/Firefox, MP4 in Safari). */
+export function pickVideoMime(): string | null {
+  if (typeof MediaRecorder === 'undefined') return null;
+  const cands = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4;codecs=avc1', 'video/mp4'];
+  return cands.find((m) => MediaRecorder.isTypeSupported(m)) ?? null;
+}
+
+export interface RecordOptions {
+  fps?: number;
+  /** bits per second */
+  bitrate?: number;
+  /** hard stop after this many seconds of wall time */
+  maxSeconds?: number;
+}
+
+export type OfflineFormat = 'webm' | 'mp4' | 'png';
+export interface OfflineOptions {
+  width: number;
+  height: number;
+  fps: number;
+  /** seconds of effect time */
+  duration: number;
+  format: OfflineFormat;
+  quality?: 'medium' | 'high' | 'very-high';
+  onProgress?: (done: number, total: number) => void;
+  signal?: AbortSignal;
+}
+export interface OfflineResult { blob: Blob; ext: string; frames: number; codec?: string }
+
+const VIDEO_CODECS: Record<'webm' | 'mp4', ('vp9' | 'vp8' | 'av1' | 'avc' | 'hevc')[]> = {
+  webm: ['vp9', 'vp8', 'av1'],
+  mp4: ['avc', 'hevc', 'av1'],
 };
+
+/** Which container formats this browser can encode at the given size (WebCodecs). */
+export async function supportedFormats(width: number, height: number): Promise<Record<OfflineFormat, string | null>> {
+  const res: Record<OfflineFormat, string | null> = { webm: null, mp4: null, png: 'png' };
+  if (typeof VideoEncoder === 'undefined') return res;
+  const { getFirstEncodableVideoCodec } = await import('./encode');
+  for (const f of ['webm', 'mp4'] as const) {
+    try { res[f] = await getFirstEncodableVideoCodec(VIDEO_CODECS[f], { width, height }); } catch { res[f] = null; }
+  }
+  return res;
+}
+
+export interface Recording {
+  /** 'loop' = restarted at t=0 and stops automatically after exactly one Output loop */
+  mode: 'loop' | 'manual';
+  mime: string;
+  startedAt: number;
+  done: Promise<Blob>;
+}
 
 function buildRamp(stops: RampStop[]): Uint16Array {
   const s = [...stops].sort((a, b) => a.p - b.p).map((x) => ({ p: x.p, c: new THREE.Color(x.c) }));
@@ -42,47 +112,66 @@ function buildRamp(stops: RampStop[]): Uint16Array {
 
 type Shared = Record<string, THREE.IUniform>;
 
+/**
+ * One particle layer on the GPU. CPU layers: state lives in the simulation (worker) and arrives as packed
+ * buffers. GPU layers: state lives in float textures owned by `gpu`, read directly by the vertex shader.
+ */
 class Layer {
+  gpu: GpuSim | null = null;
+  /** back-to-front ordering for non-additive GPU layers (created on demand) */
+  private sorter: GpuSorter | null = null;
+  private sorted = false;
+  private sol = new THREE.Vector4();
   mesh: THREE.Mesh;
   geo: THREE.InstancedBufferGeometry;
   mat: THREE.ShaderMaterial;
-  sys: ParticleSystem;
   rampTex: THREE.DataTexture;
   rampKey = '';
-  private aPos: THREE.InstancedBufferAttribute;
-  private aVel: THREE.InstancedBufferAttribute;
-  private aData: THREE.InstancedBufferAttribute;
-  private aTemp: THREE.InstancedBufferAttribute;
-  private keys: Float64Array;
+  n = 0;
+  private ib: THREE.InstancedInterleavedBuffer;
+  readonly id: string;
+  readonly cap: number;
+  readonly sig: string;
 
-  constructor(public id: string, public chain: ChainItem[], cap: number, seed: number, public sig: string, shared: Shared) {
-    this.sys = new ParticleSystem(cap, seed);
-    this.keys = new Float64Array(cap);
+  constructor(spec: LayerSpec, shared: Shared, renderer: THREE.WebGLRenderer) {
+    this.id = spec.id;
+    this.cap = spec.cap;
+    this.sig = spec.sig;
+    const cap = spec.cap;
     const g = (this.geo = new THREE.InstancedBufferGeometry());
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
     g.setIndex([0, 1, 2, 0, 2, 3]);
-    const mk = (n: number, name: string) => {
-      const a = new THREE.InstancedBufferAttribute(new Float32Array(cap * n), n);
-      a.setUsage(THREE.DynamicDrawUsage);
-      g.setAttribute(name, a);
-      return a;
-    };
-    this.aPos = mk(3, 'iPos');
-    this.aVel = mk(3, 'iVel');
-    this.aData = mk(4, 'iData');
-    this.aTemp = mk(1, 'iTemp');
-    g.instanceCount = 0;
+    // single interleaved buffer → one GPU upload per frame (CPU layers only)
+    this.ib = new THREE.InstancedInterleavedBuffer(new Float32Array(spec.gpu ? STRIDE : cap * STRIDE), STRIDE, 1);
+    this.ib.setUsage(THREE.DynamicDrawUsage);
+    if (spec.gpu) {
+      this.gpu = new GpuSim(renderer, spec);
+      g.instanceCount = this.gpu.cap; // dead slots are culled in the vertex shader
+    } else {
+      g.setAttribute('iPos', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_POS));
+      g.setAttribute('iVel', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_VEL));
+      g.setAttribute('iData', new THREE.InterleavedBufferAttribute(this.ib, 4, OFF_DATA));
+      g.setAttribute('iTemp', new THREE.InterleavedBufferAttribute(this.ib, 1, OFF_TEMP));
+      g.instanceCount = 0;
+    }
 
     this.rampTex = new THREE.DataTexture(new Uint16Array(256 * 4), 256, 1, THREE.RGBAFormat, THREE.HalfFloatType);
     this.rampTex.minFilter = this.rampTex.magFilter = THREE.LinearFilter;
     this.rampTex.generateMipmaps = false;
 
     const f = (v: number) => ({ value: v });
+    const gu: Shared = this.gpu
+      ? {
+          tPos: { value: null }, tVel: { value: null }, tAttr: { value: null }, tOrder: { value: null },
+          uTexW: { value: this.gpu.side }, uSortW: { value: 0 }, uSOL: { value: this.sol },
+        }
+      : {};
     this.mat = new THREE.ShaderMaterial({
-      vertexShader: PARTICLE_VERT,
+      vertexShader: this.gpu ? PARTICLE_VERT_GPU : PARTICLE_VERT,
       fragmentShader: PARTICLE_FRAG,
       uniforms: {
         ...shared,
+        ...gu,
         uRamp: { value: this.rampTex },
         uType: f(0), uRampSrc: f(0), uOpacity: f(1), uIntensity: f(1), uHdr: f(0), uAdditive: f(0),
         uFadeIn: f(0.1), uFadeOut: f(0.5), uErode: f(0.5), uDetail: f(1), uWarp: f(0.5), uScale: f(1),
@@ -123,6 +212,12 @@ class Layer {
     u.uSoft.value = N('soft');
     u.uStretch.value = ev.str(id, 'type') === 'Spark' ? N('stretch') : 0;
     this.mesh.renderOrder = 10 + N('order');
+    if (this.gpu) {
+      const [p, v, a] = this.gpu.textures;
+      u.tPos.value = p; u.tVel.value = v; u.tAttr.value = a;
+      this.gpu.sizeOverLife(ev, this.sol);
+      this.sorted = N('additive') < 0.99; // same rule as the CPU path
+    }
     const ramp = ev.param(id, 'ramp') as RampStop[];
     const key = JSON.stringify(ramp);
     if (key !== this.rampKey) {
@@ -132,43 +227,58 @@ class Layer {
     }
   }
 
-  sync(cam: THREE.Camera, fwd: THREE.Vector3) {
-    const s = this.sys, n = s.n;
-    const sorted = this.mat.uniforms.uAdditive.value < 0.99 && n > 1;
-    const P = this.aPos.array as Float32Array, V = this.aVel.array as Float32Array;
-    const D = this.aData.array as Float32Array, T = this.aTemp.array as Float32Array;
-    let keys: Float64Array | null = null;
-    if (sorted) {
-      keys = this.keys.subarray(0, n);
-      const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
-      for (let i = 0; i < n; i++) {
-        const d = (s.pos[i * 3] - cx) * fwd.x + (s.pos[i * 3 + 1] - cy) * fwd.y + (s.pos[i * 3 + 2] - cz) * fwd.z;
-        const q = Math.max(0, Math.min(999999, (d * 1000) | 0));
-        keys[i] = (1e6 - q) * 65536 + i;
-      }
-      keys.sort();
-    }
-    for (let k = 0; k < n; k++) {
-      const i = keys ? keys[k] % 65536 : k;
-      P[k * 3] = s.pos[i * 3]; P[k * 3 + 1] = s.pos[i * 3 + 1]; P[k * 3 + 2] = s.pos[i * 3 + 2];
-      V[k * 3] = s.vel[i * 3]; V[k * 3 + 1] = s.vel[i * 3 + 1]; V[k * 3 + 2] = s.vel[i * 3 + 2];
-      D[k * 4] = s.data[i * 4]; D[k * 4 + 1] = s.data[i * 4 + 1]; D[k * 4 + 2] = s.data[i * 4 + 2]; D[k * 4 + 3] = s.data[i * 4 + 3];
-      T[k] = s.temp[i];
-    }
+  /**
+   * Swap in a freshly packed buffer from the simulation. Returns the previously attached buffer,
+   * which the GPU no longer needs once this frame is rendered.
+   */
+  install(buf: Float32Array, n: number): Float32Array | null {
+    if (this.gpu || buf.length !== this.ib.array.length) return null;
+    const prev = this.ib.array as Float32Array;
+    this.ib.array = buf;
+    this.n = n;
+    this.ib.clearUpdateRanges();
     if (n > 0) {
-      for (const a of [this.aPos, this.aVel, this.aData, this.aTemp]) {
-        a.clearUpdateRanges();
-        a.addUpdateRange(0, n * a.itemSize);
-        a.needsUpdate = true;
-      }
+      this.ib.addUpdateRange(0, n * STRIDE);
+      this.ib.needsUpdate = true;
     }
     this.geo.instanceCount = n;
+    return prev;
+  }
+
+  /** GPU layers: advance the texture simulation to stage time `t` (resets when time goes backwards). */
+  stepGpu(t: number, ev: Evaluator, count = true) {
+    const g = this.gpu;
+    if (!g) return;
+    if (t < g.time - 1e-6) g.reset();
+    g.advanceTo(t, ev);
+    if (count) g.updateCount();
+    this.n = g.alive;
+  }
+
+  /** Non-additive GPU layers: depth-sort on the GPU for the current camera (after stepGpu/updateParams). */
+  sortGpu(renderer: THREE.WebGLRenderer, cam: THREE.Vector3, fwd: THREE.Vector3) {
+    const g = this.gpu;
+    if (!g) return;
+    const u = this.mat.uniforms;
+    if (!this.sorted || this.n === 0) { u.uSortW.value = 0; return; }
+    this.sorter ??= new GpuSorter(g.cap, g.side);
+    const [p, v] = g.textures;
+    this.sorter.sort(renderer, p, v, cam, fwd);
+    u.tOrder.value = this.sorter.texture;
+    u.uSortW.value = this.sorter.side;
+  }
+
+  reset() {
+    if (this.gpu) { this.gpu.reset(); this.n = 0; }
+    else this.install(new Float32Array(this.cap * STRIDE), 0);
   }
 
   dispose() {
     this.geo.dispose();
     this.mat.dispose();
     this.rampTex.dispose();
+    this.gpu?.dispose();
+    this.sorter?.dispose();
   }
 }
 
@@ -201,6 +311,16 @@ function groundTexture(kind: string): THREE.CanvasTexture {
   return tex;
 }
 
+export interface StageOptions {
+  /** orbit / zoom with the mouse (default true) */
+  interactive?: boolean;
+  /** cap for devicePixelRatio (default 2) */
+  maxPixelRatio?: number;
+  powerPreference?: WebGLPowerPreference;
+  /** offscreen still renderer (thumbnails): no render loop, no worker, no resize tracking, doesn't touch `runtime` */
+  still?: boolean;
+}
+
 export class Stage {
   renderer: THREE.WebGLRenderer;
   scene = new THREE.Scene();
@@ -213,6 +333,10 @@ export class Stage {
   playing = true;
   t = 0;
   private layers = new Map<string, Layer>();
+  private sim: SimClient;
+  private rt: ReturnType<typeof makeRuntime>;
+  private still: boolean;
+  private freed: Freed[] = [];
   private lightIds: string[] = [];
   private outId: string | undefined;
   private sig = '';
@@ -225,20 +349,36 @@ export class Stage {
   private sunL: THREE.DirectionalLight;
   private pts: THREE.PointLight[] = [];
   private ground: THREE.Mesh;
+  /** visible Collider nodes (display ≠ Hidden), by node id */
+  private colliders = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>>();
+  private colliderGeo = { Sphere: new THREE.SphereGeometry(1, 48, 24), SphereWire: new THREE.SphereGeometry(1, 20, 10), Box: new THREE.BoxGeometry(1, 1, 1) };
   private groundMat: THREE.MeshStandardMaterial;
   private groundKind = '';
   private groundTex = new Map<string, THREE.CanvasTexture>();
   private shared: Shared;
   private ro: ResizeObserver;
   private fwd = new THREE.Vector3();
+  private view: View = { cam: [0, 0, 0], fwd: [0, 0, -1] };
+  private rec: { r: MediaRecorder; info: Recording; stream: MediaStream; timer: number } | null = null;
+  private offline = false;
+  private gpuOk = false;
+  /** called when a recording stops on its own (loop finished / time limit) */
+  onRecordingEnd?: () => void;
   private outDefaults = defaultParams('output');
 
-  constructor(private container: HTMLElement) {
+  constructor(private container: HTMLElement, opts: StageOptions = {}) {
     const w = container.clientWidth || 800, h = container.clientHeight || 600;
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.still = !!opts.still;
+    this.rt = opts.still ? makeRuntime() : runtime;
+    this.sim = new SimClient(!opts.still);
+    if (opts.still) this.active = false;
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: opts.powerPreference ?? 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, opts.maxPixelRatio ?? 2));
     this.renderer.setSize(w, h);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.gpuOk = gpuSimSupported(this.renderer);
+    this.rt.gpuSim = this.gpuOk;
+    this.sim.setGpu(this.gpuOk);
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.display = 'block';
 
@@ -249,6 +389,7 @@ export class Stage {
     this.controls.maxPolarAngle = Math.PI / 2 - 0.01;
     this.controls.minDistance = 0.5;
     this.controls.maxDistance = 80;
+    this.controls.enabled = opts.interactive ?? true;
     this.frameCamera();
 
     this.scene.background = new THREE.Color('#05070b');
@@ -257,7 +398,7 @@ export class Stage {
     this.hemi = new THREE.HemisphereLight('#8fa6d0', '#202020', 0.5);
     this.sunL = new THREE.DirectionalLight('#a9bcff', 1);
     this.scene.add(this.hemi, this.sunL);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < MAX_LIGHTS; i++) {
       const p = new THREE.PointLight('#ff9a45', 0, 0, 2);
       this.pts.push(p);
       this.scene.add(p);
@@ -301,9 +442,10 @@ export class Stage {
     this.composer.addPass(this.film);
 
     this.ro = new ResizeObserver(() => this.resize());
+    this.loop = this.loop.bind(this);
+    if (opts.still) return;
     this.ro.observe(container);
     this.resize();
-    this.loop = this.loop.bind(this);
     this.raf = requestAnimationFrame(this.loop);
   }
 
@@ -313,12 +455,57 @@ export class Stage {
     this.controls.update();
   }
 
+  /** Stop/resume the render loop entirely (e.g. an embedded player scrolled out of view). */
+  setActive(v: boolean) {
+    if (v === this.active || this.offline) return;
+    this.active = v;
+    cancelAnimationFrame(this.raf);
+    if (v) {
+      this.last = performance.now();
+      this.raf = requestAnimationFrame(this.loop);
+    }
+  }
+  private active = true;
+
+  /**
+   * Render a single frame of graph `g` at time `t` into a `w`×`h` image (data URL). The simulation runs
+   * synchronously from 0 to t on this thread — meant for a `still` stage (thumbnails), not the live viewport.
+   */
+  renderStill(g: Graph, t: number, w: number, h: number, type = 'image/webp', quality = 0.82): string {
+    if (this.offline) throw new Error('A render is in progress');
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(w, h, false);
+    this.composer.setPixelRatio(1);
+    this.composer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.film.uniforms.uRes.value.set(w, h);
+    this.frameCamera();
+    this.setGraph(g);
+    this.t = 0;
+    if (this.dirty) this.compile();
+    this.freed = [];
+    for (const L of this.layers.values()) L.reset();
+    const sim = new SimCore();
+    sim.setGpu(this.gpuOk);
+    sim.setGraph(this.ev.graph);
+    sim.seek(t);
+    this.camera.getWorldDirection(this.fwd);
+    const c = this.camera.position;
+    this.applyFrame({ epoch: 0, t: sim.t, ms: 0, layers: sim.pack({ cam: [c.x, c.y, c.z], fwd: [this.fwd.x, this.fwd.y, this.fwd.z] }) });
+    this.freed = [];
+    this.draw(sim.t);
+    // read back right after rendering (the drawing buffer isn't preserved)
+    return this.renderer.domElement.toDataURL(type, quality);
+  }
+
   setAutoRotate(v: boolean) {
     this.controls.autoRotate = v;
     this.controls.autoRotateSpeed = 0.8;
   }
 
   resize() {
+    if (this.offline) return; // offline render owns the canvas size
     const w = this.container.clientWidth, h = this.container.clientHeight;
     if (w < 2 || h < 2) return;
     this.renderer.setSize(w, h);
@@ -331,9 +518,8 @@ export class Stage {
 
   setGraph(g: Graph) {
     this.ev.setGraph(g);
-    const sig =
-      g.nodes.map((n) => n.id + ':' + n.type + (n.type === 'emitter' ? ':' + n.params.max + ':' + n.params.seed : '')).join(',') +
-      '|' + g.links.map((l) => l.from + '>' + l.to + ':' + l.port).join(',');
+    this.sim.setGraph(g);
+    const sig = graphSig(g);
     if (sig !== this.sig) {
       this.sig = sig;
       this.dirty = true;
@@ -342,7 +528,61 @@ export class Stage {
 
   restart() {
     this.t = 0;
-    this.layers.forEach((l) => l.sys.reset());
+    this.sim.restart();
+    this.freed = [];
+    for (const L of this.layers.values()) L.reset();
+  }
+
+  /** Jump to time t: the simulation re-runs from 0 up to t (CPU layers in the worker, GPU layers here). */
+  seek(t: number) {
+    if (this.offline) return;
+    this.t = Math.max(0, t);
+    this.sim.seek(this.t);
+    this.freed = [];
+    for (const L of this.layers.values()) L.reset();
+  }
+
+  get recording(): Recording | null {
+    return this.rec?.info ?? null;
+  }
+
+  /**
+   * Record the viewport canvas to a video. If the Output has a loop length, the effect restarts and
+   * exactly one loop is captured; otherwise it records until `stopRecording()` (or `maxSeconds`).
+   */
+  startRecording(opts: RecordOptions = {}): Recording {
+    if (this.rec) return this.rec.info;
+    const mime = pickVideoMime();
+    const canvas = this.renderer.domElement;
+    if (!mime || typeof canvas.captureStream !== 'function') throw new Error('Video recording is not supported in this browser');
+    const fps = opts.fps ?? 60;
+    const stream = canvas.captureStream(fps);
+    const px = canvas.width * canvas.height;
+    const bitrate = opts.bitrate ?? Math.round(Math.min(40e6, Math.max(6e6, px * fps * 0.12)));
+    const r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bitrate });
+    const chunks: Blob[] = [];
+    r.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    const mode: Recording['mode'] = this.O('loop') > 0 ? 'loop' : 'manual';
+    const done = new Promise<Blob>((resolve, reject) => {
+      r.onstop = () => resolve(new Blob(chunks, { type: mime.split(';')[0] }));
+      r.onerror = (e) => reject((e as unknown as { error?: Error }).error ?? new Error('recording failed'));
+    });
+    if (mode === 'loop') this.restart();
+    r.start(250);
+    const timer = window.setTimeout(() => this.stopRecording(true), (opts.maxSeconds ?? 120) * 1000);
+    const info: Recording = { mode, mime, startedAt: performance.now(), done };
+    this.rec = { r, info, stream, timer };
+    return info;
+  }
+
+  stopRecording(auto = false) {
+    const rec = this.rec;
+    if (!rec) return;
+    this.rec = null;
+    clearTimeout(rec.timer);
+    if (rec.r.state !== 'inactive') rec.r.stop();
+    rec.stream.getTracks().forEach((t) => t.stop());
+    if (auto) this.onRecordingEnd?.();
   }
 
   capture(): string {
@@ -350,53 +590,41 @@ export class Stage {
     return this.renderer.domElement.toDataURL('image/png');
   }
 
-  private chainOf(renderId: string): ChainItem[] | null {
-    const items: ChainItem[] = [];
-    let cur = this.ev.upstream(renderId, 'in');
-    for (let guard = 0; cur && guard < 64; guard++) {
-      const n = this.ev.node(cur);
-      const d = n && DEFS[n.type];
-      if (!n || !d) return null;
-      items.push({ id: n.id, type: n.type });
-      if (d.cat === 'Emitter') return items.reverse();
-      if (d.cat !== 'Modifier') return null;
-      cur = this.ev.upstream(cur, 'in');
-    }
-    return null;
-  }
-
+  /** Mirror the simulation's layer set with GPU meshes (same compile rules → same ids/sigs). */
   private compile() {
-    const ev = this.ev, g = ev.graph;
-    const out = g.nodes.find((n) => n.type === 'output');
-    this.outId = out?.id;
-    const srcs = out ? g.links.filter((l) => l.to === out.id && l.port === 'in').map((l) => l.from) : [];
+    this.ev.frame(this.t);
+    const { outId, layers, lights } = compileGraph(this.ev, this.gpuOk);
+    this.outId = outId;
     const keep = new Set<string>();
-    const lights: string[] = [];
-    for (const sid of srcs) {
-      const n = ev.node(sid);
-      if (!n) continue;
-      if (n.type === 'light') { lights.push(sid); continue; }
-      if (n.type !== 'render') continue;
-      const chain = this.chainOf(sid);
-      if (!chain) continue;
-      const cap = Math.max(1, Math.min(40000, Math.round(ev.num(chain[0].id, 'max'))));
-      const seed = Math.round(ev.num(chain[0].id, 'seed'));
-      const sig = chain.map((c) => c.id + ':' + c.type).join('>') + '|' + cap + '|' + seed;
-      let L = this.layers.get(sid);
-      if (!L || L.sig !== sig) {
+    for (const spec of layers) {
+      let L = this.layers.get(spec.id);
+      if (!L || L.sig !== spec.sig) {
         if (L) { this.scene.remove(L.mesh); L.dispose(); }
-        L = new Layer(sid, chain, cap, seed, sig, this.shared);
-        L.sys.time = this.t;
-        this.layers.set(sid, L);
+        L = new Layer(spec, this.shared, this.renderer);
+        L.gpu?.startAt(this.t); // like new CPU layers: start empty at the current time
+        this.layers.set(spec.id, L);
         this.scene.add(L.mesh);
       }
-      keep.add(sid);
+      keep.add(spec.id);
     }
     for (const [id, L] of this.layers) {
-      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); }
+      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); this.rt.counts.delete(id); }
     }
-    this.lightIds = lights.slice(0, 3);
+    this.lightIds = lights;
     this.dirty = false;
+  }
+
+  /** Attach a finished simulation frame to the meshes. */
+  private applyFrame(f: SimFrame) {
+    this.t = f.t;
+    this.rt.simMs = f.ms;
+    for (const p of f.layers) {
+      const L = this.layers.get(p.id);
+      if (!L || L.sig !== p.sig) continue; // layer was rebuilt since the request — drop
+      const prev = L.install(p.buf, p.n);
+      if (prev) this.freed.push({ id: L.id, sig: L.sig, buf: prev });
+      this.rt.counts.set(L.id, p.n);
+    }
   }
 
   private O(k: string): number {
@@ -432,7 +660,7 @@ export class Stage {
     (this.shared.uAmb.value as THREE.Vector3).set(0.55 * amb, 0.65 * amb, 0.85 * amb);
 
     const LP = this.shared.uLP.value as THREE.Vector3[], LC = this.shared.uLC.value as THREE.Vector3[];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < MAX_LIGHTS; i++) {
       const id = this.lightIds[i];
       if (id) {
         const I = Math.max(0, this.ev.num(id, 'intensity'));
@@ -463,9 +691,170 @@ export class Stage {
         this.groundMat.needsUpdate = true;
       }
     }
+    this.syncColliders();
     this.film.uniforms.uGrain.value = this.O('grain');
     this.film.uniforms.uVig.value = this.O('vignette');
     this.film.uniforms.uAb.value = this.O('aberration');
+  }
+
+  /** Show Collider nodes as scene geometry (params can be animated, so this runs every frame). */
+  private syncColliders() {
+    const ev = this.ev, seen = new Set<string>();
+    for (const n of ev.graph.nodes) {
+      if (n.type !== 'collider') continue;
+      const display = ev.str(n.id, 'display');
+      if (display === 'Hidden') continue;
+      seen.add(n.id);
+      let m = this.colliders.get(n.id);
+      if (!m) {
+        m = new THREE.Mesh(this.colliderGeo.Sphere, new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0 }));
+        m.renderOrder = 0;
+        this.colliders.set(n.id, m);
+        this.scene.add(m);
+      }
+      const box = ev.str(n.id, 'shape') === 'Box';
+      m.geometry = box ? this.colliderGeo.Box : display === 'Wire' ? this.colliderGeo.SphereWire : this.colliderGeo.Sphere;
+      m.position.set(ev.num(n.id, 'px'), ev.num(n.id, 'py'), ev.num(n.id, 'pz'));
+      if (box) m.scale.set(ev.num(n.id, 'sx'), ev.num(n.id, 'sy'), ev.num(n.id, 'sz'));
+      else m.scale.setScalar(ev.num(n.id, 'radius'));
+      const mat = m.material, wire = display === 'Wire';
+      // a container (Keep Inside) is drawn from the inside: back faces only, so the particles stay visible
+      const side = ev.str(n.id, 'mode') === 'Inside' && !wire ? THREE.BackSide : THREE.FrontSide;
+      if (mat.wireframe !== wire || mat.side !== side) { mat.wireframe = wire; mat.side = side; mat.needsUpdate = true; }
+      mat.color.set(ev.str(n.id, 'color'));
+      // wireframe is a guide, not a surface: self-lit so it reads in dark scenes
+      if (wire) mat.emissive.copy(mat.color).multiplyScalar(0.6); else mat.emissive.setRGB(0, 0, 0);
+      mat.opacity = wire ? 0.45 : 1;
+      mat.transparent = wire;
+      mat.depthWrite = !wire;
+    }
+    for (const [id, m] of this.colliders) {
+      if (seen.has(id)) continue;
+      this.scene.remove(m);
+      m.material.dispose();
+      this.colliders.delete(id);
+    }
+  }
+
+  /** Evaluate params at the current time and render one frame. */
+  private draw(filmTime: number) {
+    const ev = this.ev;
+    this.rt.time = this.t;
+    let gpuTotal = 0, gpuExact = true;
+    for (const L of this.layers.values()) if (L.gpu) { L.stepGpu(this.t, ev, !this.still); gpuTotal += L.n; gpuExact &&= L.gpu.exact; this.rt.counts.set(L.id, L.n); }
+    this.rt.gpuTotal = gpuTotal;
+    this.rt.gpuExact = gpuExact;
+    ev.frame(this.t);
+    this.shared.uTime.value = this.t;
+    this.applyScene();
+    let total = 0;
+    this.camera.getWorldDirection(this.fwd);
+    for (const L of this.layers.values()) {
+      L.updateParams(ev);
+      L.sortGpu(this.renderer, this.camera.position, this.fwd);
+      total += L.n;
+    }
+    this.rt.total = total;
+    for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') this.rt.values.set(n.id, ev.value(n.id));
+    this.film.uniforms.uTime.value = filmTime;
+    this.composer.render();
+  }
+
+  get rendering() { return this.offline; }
+
+  /**
+   * Deterministic offline render: fixed time step per frame, any resolution, independent of the live FPS.
+   * The live loop is paused meanwhile; the simulation runs synchronously on this thread for exact timing.
+   */
+  async renderOffline(o: OfflineOptions): Promise<OfflineResult> {
+    if (this.offline) throw new Error('A render is already in progress');
+    this.stopRecording();
+    this.offline = true;
+    cancelAnimationFrame(this.raf);
+    const canvas = this.renderer.domElement;
+    const prevPR = this.renderer.getPixelRatio();
+    const w = Math.max(16, Math.round(o.width / 2) * 2), h = Math.max(16, Math.round(o.height / 2) * 2); // encoders want even sizes
+    const fps = Math.max(1, Math.min(120, Math.round(o.fps)));
+    const total = Math.max(1, Math.round(o.duration * fps));
+    const pngs: ZipEntry[] = [];
+    let output: import('./encode').Output | null = null;
+    let source: import('./encode').CanvasSource | null = null;
+    let codec: string | undefined;
+    const sim = new SimCore();
+    try {
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(w, h, false);
+      this.composer.setPixelRatio(1);
+      this.composer.setSize(w, h);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.film.uniforms.uRes.value.set(w, h);
+
+      if (o.format !== 'png') {
+        const mb = await import('./encode');
+        codec = (await mb.getFirstEncodableVideoCodec(VIDEO_CODECS[o.format], { width: w, height: h })) ?? undefined;
+        if (!codec) throw new Error(`This browser cannot encode ${o.format.toUpperCase()} at ${w}×${h}`);
+        // explicit bitrate (bits per pixel per frame): mediabunny's Quality presets try quantizer mode first,
+        // which some VP9 encoders map to extremely low quality — a plain VBR target is predictable everywhere
+        const bpp = o.quality === 'medium' ? 0.06 : o.quality === 'very-high' ? 0.2 : 0.11;
+        const quality = Math.round(Math.min(120e6, Math.max(1e6, w * h * fps * bpp)));
+        output = new mb.Output({
+          format: o.format === 'mp4' ? new mb.Mp4OutputFormat({ fastStart: 'in-memory' }) : new mb.WebMOutputFormat(),
+          target: new mb.BufferTarget(),
+        });
+        source = new mb.CanvasSource(canvas, { codec: codec as 'vp9', bitrate: quality, keyFrameInterval: 2 });
+        output.addVideoTrack(source, { frameRate: fps });
+        await output.start();
+      }
+
+      if (this.dirty) this.compile();
+      this.t = 0;
+      this.freed = [];
+      for (const L of this.layers.values()) L.reset();
+      sim.setGpu(this.gpuOk);
+      sim.setGraph(this.ev.graph);
+      sim.restart();
+
+      const dt = 1 / fps;
+      for (let i = 0; i < total; i++) {
+        if (o.signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
+        if (i > 0) sim.advance(dt);
+        this.camera.getWorldDirection(this.fwd);
+        const c = this.camera.position;
+        this.applyFrame({ epoch: 0, t: sim.t, ms: 0, layers: sim.pack({ cam: [c.x, c.y, c.z], fwd: [this.fwd.x, this.fwd.y, this.fwd.z] }) });
+        for (const f of this.freed) sim.recycle(f.id, f.sig, f.buf);
+        this.freed = [];
+        if (this.controls.autoRotate) this.controls.update(dt); else this.controls.update();
+        this.draw(i * dt);
+        // capture synchronously, right after rendering (drawing buffer is not preserved)
+        if (source) await source.add(i * dt, dt);
+        else {
+          const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
+          if (!blob) throw new Error('PNG encoding failed');
+          pngs.push({ name: `frame_${String(i).padStart(5, '0')}.png`, data: new Uint8Array(await blob.arrayBuffer()) });
+        }
+        o.onProgress?.(i + 1, total);
+        if (i % 2 === 1) await new Promise((r) => setTimeout(r, 0)); // keep the UI responsive
+      }
+
+      if (output) {
+        await output.finalize();
+        const buf = (output.target as import('./encode').BufferTarget).buffer!;
+        return { blob: new Blob([buf], { type: o.format === 'mp4' ? 'video/mp4' : 'video/webm' }), ext: o.format, frames: total, codec };
+      }
+      return { blob: new Blob([buildZip(pngs)], { type: 'application/zip' }), ext: 'zip', frames: total, codec: 'png' };
+    } catch (e) {
+      if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
+      throw e;
+    } finally {
+      this.renderer.setPixelRatio(prevPR);
+      this.composer.setPixelRatio(prevPR);
+      this.offline = false;
+      this.resize();
+      this.restart();
+      this.last = performance.now();
+      if (this.active) this.raf = requestAnimationFrame(this.loop);
+    }
   }
 
   private loop() {
@@ -473,45 +862,44 @@ export class Stage {
     const now = performance.now();
     const rawDt = (now - this.last) / 1000;
     this.last = now;
-    const dt = Math.min(rawDt, 1 / 20);
     this.fpsAcc += rawDt; this.fpsN++;
-    if (this.fpsAcc > 0.5) { runtime.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; }
+    if (this.fpsAcc > 0.5) { this.rt.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; }
 
-    const ev = this.ev;
-    ev.frame(this.t);
     if (this.dirty) this.compile();
 
+    // newest simulation result (from the worker, or computed synchronously in fallback mode)
+    const f = this.sim.poll();
+    if (f) this.applyFrame(f);
     const loop = this.O('loop');
-    if (this.playing) {
-      this.t += dt;
-      if (loop > 0 && this.t >= loop) { this.restart(); }
-      ev.frame(this.t);
+    if (loop > 0 && this.t >= loop) {
+      // a loop-mode recording captures exactly one cycle
+      if (this.rec?.info.mode === 'loop') this.stopRecording(true);
+      this.restart();
     }
-    runtime.time = this.t;
-    this.shared.uTime.value = this.t;
-    this.applyScene();
 
-    this.camera.getWorldDirection(this.fwd);
-    let total = 0;
-    for (const L of this.layers.values()) {
-      if (this.playing && dt > 0) L.sys.step(dt, L.chain, ev);
-      L.updateParams(ev);
-      L.sync(this.camera, this.fwd);
-      runtime.counts.set(L.id, L.sys.n);
-      total += L.sys.n;
-    }
-    runtime.total = total;
-    for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') runtime.values.set(n.id, ev.value(n.id));
-
-    this.film.uniforms.uTime.value = now * 0.001;
+    this.rt.simMode = this.sim.mode;
     this.controls.update();
-    this.composer.render();
+    this.draw(now * 0.001);
+
+    // kick off the next step; buffers detached by this frame go back to the sim for reuse
+    this.camera.getWorldDirection(this.fwd);
+    const c = this.camera.position;
+    this.view.cam[0] = c.x; this.view.cam[1] = c.y; this.view.cam[2] = c.z;
+    this.view.fwd[0] = this.fwd.x; this.view.fwd[1] = this.fwd.y; this.view.fwd[2] = this.fwd.z;
+    const dt = this.playing ? Math.min(rawDt, MAX_ADVANCE) : 0;
+    const freed = this.freed;
+    this.freed = [];
+    this.sim.request(dt, { cam: [...this.view.cam], fwd: [...this.view.fwd] }, freed);
   }
 
   dispose() {
     cancelAnimationFrame(this.raf);
+    this.stopRecording();
+    this.sim.dispose();
     this.ro.disconnect();
     this.layers.forEach((l) => l.dispose());
+    this.colliders.forEach((m) => m.material.dispose());
+    Object.values(this.colliderGeo).forEach((g) => g.dispose());
     this.controls.dispose();
     this.composer.dispose();
     this.renderer.dispose();
