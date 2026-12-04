@@ -20,7 +20,8 @@ export class SimClient {
   private graph: Graph | null = null;
   private gpuOk = false;
 
-  constructor() {
+  constructor(useWorker = true) {
+    if (!useWorker) { this.useLocal(); return; }
     try {
       this.worker = new SimWorker();
       this.worker.onmessage = (e: MessageEvent<FromSim>) => {

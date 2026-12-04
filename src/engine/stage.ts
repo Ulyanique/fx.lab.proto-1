@@ -16,7 +16,7 @@ import { MAX_ADVANCE, MAX_LIGHTS, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, 
 import { buildZip, type ZipEntry } from '../utils/zip';
 import type { Graph, RampStop } from './types';
 
-export const runtime = {
+const makeRuntime = () => ({
   values: new Map<string, number>(),
   counts: new Map<string, number>(),
   fps: 0,
@@ -29,7 +29,9 @@ export const runtime = {
   gpuSim: false,
   /** live particles in GPU layers (approximate) */
   gpuTotal: 0,
-};
+});
+/** Live stats of the editor's viewport stage (read by the UI). */
+export const runtime = makeRuntime();
 
 type Freed = { id: string; sig: string; buf: Float32Array };
 
@@ -312,6 +314,8 @@ export interface StageOptions {
   /** cap for devicePixelRatio (default 2) */
   maxPixelRatio?: number;
   powerPreference?: WebGLPowerPreference;
+  /** offscreen still renderer (thumbnails): no render loop, no worker, no resize tracking, doesn't touch `runtime` */
+  still?: boolean;
 }
 
 export class Stage {
@@ -326,7 +330,8 @@ export class Stage {
   playing = true;
   t = 0;
   private layers = new Map<string, Layer>();
-  private sim = new SimClient();
+  private sim: SimClient;
+  private rt: ReturnType<typeof makeRuntime>;
   private freed: Freed[] = [];
   private lightIds: string[] = [];
   private outId: string | undefined;
@@ -356,12 +361,15 @@ export class Stage {
 
   constructor(private container: HTMLElement, opts: StageOptions = {}) {
     const w = container.clientWidth || 800, h = container.clientHeight || 600;
+    this.rt = opts.still ? makeRuntime() : runtime;
+    this.sim = new SimClient(!opts.still);
+    if (opts.still) this.active = false;
     this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: opts.powerPreference ?? 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, opts.maxPixelRatio ?? 2));
     this.renderer.setSize(w, h);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.gpuOk = gpuSimSupported(this.renderer);
-    runtime.gpuSim = this.gpuOk;
+    this.rt.gpuSim = this.gpuOk;
     this.sim.setGpu(this.gpuOk);
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.display = 'block';
@@ -426,9 +434,10 @@ export class Stage {
     this.composer.addPass(this.film);
 
     this.ro = new ResizeObserver(() => this.resize());
+    this.loop = this.loop.bind(this);
+    if (opts.still) return;
     this.ro.observe(container);
     this.resize();
-    this.loop = this.loop.bind(this);
     this.raf = requestAnimationFrame(this.loop);
   }
 
@@ -449,6 +458,38 @@ export class Stage {
     }
   }
   private active = true;
+
+  /**
+   * Render a single frame of graph `g` at time `t` into a `w`×`h` image (data URL). The simulation runs
+   * synchronously from 0 to t on this thread — meant for a `still` stage (thumbnails), not the live viewport.
+   */
+  renderStill(g: Graph, t: number, w: number, h: number, type = 'image/webp', quality = 0.82): string {
+    if (this.offline) throw new Error('A render is in progress');
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(w, h, false);
+    this.composer.setPixelRatio(1);
+    this.composer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.film.uniforms.uRes.value.set(w, h);
+    this.frameCamera();
+    this.setGraph(g);
+    this.t = 0;
+    if (this.dirty) this.compile();
+    this.freed = [];
+    for (const L of this.layers.values()) L.reset();
+    const sim = new SimCore();
+    sim.setGpu(this.gpuOk);
+    sim.setGraph(this.ev.graph);
+    sim.seek(t);
+    this.camera.getWorldDirection(this.fwd);
+    const c = this.camera.position;
+    this.applyFrame({ epoch: 0, t: sim.t, ms: 0, layers: sim.pack({ cam: [c.x, c.y, c.z], fwd: [this.fwd.x, this.fwd.y, this.fwd.z] }) });
+    this.freed = [];
+    this.draw(sim.t);
+    // read back right after rendering (the drawing buffer isn't preserved)
+    return this.renderer.domElement.toDataURL(type, quality);
+  }
 
   setAutoRotate(v: boolean) {
     this.controls.autoRotate = v;
@@ -559,7 +600,7 @@ export class Stage {
       keep.add(spec.id);
     }
     for (const [id, L] of this.layers) {
-      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); runtime.counts.delete(id); }
+      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); this.rt.counts.delete(id); }
     }
     this.lightIds = lights;
     this.dirty = false;
@@ -568,13 +609,13 @@ export class Stage {
   /** Attach a finished simulation frame to the meshes. */
   private applyFrame(f: SimFrame) {
     this.t = f.t;
-    runtime.simMs = f.ms;
+    this.rt.simMs = f.ms;
     for (const p of f.layers) {
       const L = this.layers.get(p.id);
       if (!L || L.sig !== p.sig) continue; // layer was rebuilt since the request — drop
       const prev = L.install(p.buf, p.n);
       if (prev) this.freed.push({ id: L.id, sig: L.sig, buf: prev });
-      runtime.counts.set(L.id, p.n);
+      this.rt.counts.set(L.id, p.n);
     }
   }
 
@@ -650,10 +691,10 @@ export class Stage {
   /** Evaluate params at the current time and render one frame. */
   private draw(filmTime: number) {
     const ev = this.ev;
-    runtime.time = this.t;
+    this.rt.time = this.t;
     let gpuTotal = 0;
-    for (const L of this.layers.values()) if (L.gpu) { L.stepGpu(this.t, ev); gpuTotal += L.n; runtime.counts.set(L.id, L.n); }
-    runtime.gpuTotal = gpuTotal;
+    for (const L of this.layers.values()) if (L.gpu) { L.stepGpu(this.t, ev); gpuTotal += L.n; this.rt.counts.set(L.id, L.n); }
+    this.rt.gpuTotal = gpuTotal;
     ev.frame(this.t);
     this.shared.uTime.value = this.t;
     this.applyScene();
@@ -664,8 +705,8 @@ export class Stage {
       L.sortGpu(this.renderer, this.camera.position, this.fwd);
       total += L.n;
     }
-    runtime.total = total;
-    for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') runtime.values.set(n.id, ev.value(n.id));
+    this.rt.total = total;
+    for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') this.rt.values.set(n.id, ev.value(n.id));
     this.film.uniforms.uTime.value = filmTime;
     this.composer.render();
   }
@@ -773,7 +814,7 @@ export class Stage {
     const rawDt = (now - this.last) / 1000;
     this.last = now;
     this.fpsAcc += rawDt; this.fpsN++;
-    if (this.fpsAcc > 0.5) { runtime.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; }
+    if (this.fpsAcc > 0.5) { this.rt.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; }
 
     if (this.dirty) this.compile();
 
@@ -787,7 +828,7 @@ export class Stage {
       this.restart();
     }
 
-    runtime.simMode = this.sim.mode;
+    this.rt.simMode = this.sim.mode;
     this.controls.update();
     this.draw(now * 0.001);
 

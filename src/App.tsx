@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { assertGraphLike, defaultParams } from './engine/defs';
 import { PRESETS, clone } from './engine/presets';
+import { PresetMenu } from './ui/PresetMenu';
 import type { Graph } from './engine/types';
 import { hasHistory, useStore } from './store';
 import { exportPlayerHtml } from './utils/htmlExport';
@@ -86,7 +87,6 @@ export default function App() {
     window.addEventListener('pointerup', up);
   };
 
-  const saved = Object.keys(library);
   const libKey = graph.name.trim() || 'Untitled';
   const canUndo = useStore((s) => hasHistory(s.past, s.graph));
   const canRedo = useStore((s) => hasHistory(s.future, s.graph));
@@ -101,25 +101,7 @@ export default function App() {
           onChange={(e) => useStore.getState().rename(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') e.currentTarget.blur(); }}
         />
-        <select
-          className="fx-presets"
-          value=""
-          onChange={(e) => {
-            const v = e.target.value;
-            if (PRESETS[v]) load(PRESETS[v]);
-            else if (library[v]) load(library[v]);
-          }}
-        >
-          <option value="">PRESETS</option>
-          <optgroup label="Built-in">
-            {Object.keys(PRESETS).map((k) => <option key={k} value={k}>{k}</option>)}
-          </optgroup>
-          {saved.length > 0 && (
-            <optgroup label="Saved">
-              {saved.map((k) => <option key={k} value={k}>{k}</option>)}
-            </optgroup>
-          )}
-        </select>
+        <PresetMenu presets={PRESETS} library={library} onPick={load} />
         <button onClick={() => load({ version: 1, name: 'Untitled', links: [], nodes: [{ id: 'out', type: 'output', x: 0, y: 0, params: defaultParams('output') }] })}>NEW</button>
         <button title="Save to library (Ctrl/⌘+S)" onClick={() => useStore.getState().saveToLibrary()}>SAVE</button>
         {library[libKey] && (

@@ -39,6 +39,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Fit view | `F` or `Home` |
 | Play / pause | `Space` |
 | Keyframe a param | Hover it and click **◆** (see *Timeline & keyframes* below) |
+| Presets | `PRESETS` opens the built-in examples and your saved effects as cards with thumbnails. Thumbnails are rendered in the background the first time and cached; an edited effect gets a new one |
 | Save to library | `SAVE` or `Ctrl/⌘+S` (stored in `localStorage`) |
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
 | Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
@@ -115,7 +116,7 @@ src/
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
   player/         embeddable player: FxPlayer + <fx-player> (lib build: vite.player.config.ts)
-  ui/             node editor, viewport, param controls, layout
+  ui/             node editor, viewport, timeline, param controls, presets menu (+ thumbnail renderer), layout
   utils/          zip writer, standalone HTML export
   store.ts        zustand store: graph, selection, undo/redo, library, persistence, clipboard
 tools/            build plugins (player bundle embedded in the editor)
