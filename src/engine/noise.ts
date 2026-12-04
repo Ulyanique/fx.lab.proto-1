@@ -50,6 +50,27 @@ export function curl(x: number, y: number, z: number) {
   CURL.z = (p2(x + E, y, z) - b2 - (p1(x, y + E, z) - b1)) * i;
 }
 
+/** 32-bit integer hash (lowbias32). Mirrored in the GPU solver's GLSL — keep them identical. */
+export function hash32(x: number): number {
+  x ^= x >>> 16; x = Math.imul(x, 0x7feb352d);
+  x ^= x >>> 15; x = Math.imul(x, 0x846ca68b);
+  x ^= x >>> 16;
+  return x >>> 0;
+}
+
+/** Emitter seed → the key that particle RNG streams are derived from (the GPU gets it as a uniform). */
+export const seedKey = (seed: number) => hash32(Math.imul(seed >>> 0, 0x9e3779b1) >>> 0);
+
+/**
+ * Per-particle random stream: particle #serial of an emitter draws the same numbers on the CPU and the GPU,
+ * however the emission is split into steps. State is a uint32; `next()` returns [0, 1) with 24-bit resolution.
+ */
+export class ParticleRng {
+  s = 0;
+  start(key: number, serial: number) { this.s = hash32((Math.imul(serial >>> 0, 747796405) ^ key) >>> 0); }
+  next = () => { this.s = hash32((this.s + 0x9e3779b9) >>> 0); return (this.s >>> 8) / 16777216; };
+}
+
 export function mulberry32(seed: number) {
   let a = seed >>> 0;
   return () => {

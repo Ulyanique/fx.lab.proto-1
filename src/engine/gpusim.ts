@@ -4,7 +4,7 @@ import { SHAPES } from './defs';
 import type { Evaluator } from './evaluator';
 import { GpuEmitter, texSide } from './gpuemit';
 import { colliderOf } from './sim';
-import { perlin, perm } from './noise';
+import { perlin, perm, seedKey } from './noise';
 import { GPU_MAX_PARTICLES, MAX_SUBSTEP, type LayerSpec } from './simcore';
 const MAXM = 8;
 
@@ -67,8 +67,8 @@ precision highp float;
 precision highp int;
 precision highp sampler2D;
 uniform sampler2D tPos, tVel, tAttr;
-uniform int uTexW, uCap, uSpawnStart, uSpawnCount;
-uniform uint uFrame, uSeed;
+uniform int uTexW, uCap, uSpawnStart, uSpawnCount, uSpawnRate;
+uniform uint uSerial, uSeed;
 uniform float uDt, uTime;
 // emitter
 uniform int uShape, uRadial;
@@ -133,8 +133,10 @@ void main() {
   if (i >= uCap) { oPos = P; oVel = vec4(0.0, 0.0, 0.0, -1.0); oAttr = A; return; }
 
   // ---- spawn into this slot? (ring buffer range, wrap-aware) ----
-  if (((i - uSpawnStart + uCap) % uCap) < uSpawnCount) {
-    rngState = hash(uint(i) * 747796405u ^ hash(uFrame * 2891336453u ^ uSeed));
+  int k = (i - uSpawnStart + uCap) % uCap;
+  if (k < uSpawnCount) {
+    // per-particle stream keyed by its emission serial — identical to ParticleRng on the CPU (noise.ts)
+    rngState = hash((uSerial + uint(k)) * 747796405u ^ uSeed);
     vec3 n = vec3(0.0, 1.0, 0.0), p = vec3(0.0);
     #define UNIT { float u = rnd() * 2.0 - 1.0, a = rnd() * TAU, s = sqrt(1.0 - u * u); n = vec3(s * cos(a), u, s * sin(a)); }
     if (uShape == 0) { UNIT }
@@ -162,7 +164,7 @@ void main() {
       d = vec3(sn * cos(a), cs, sn * sin(a));
     }
     vec3 vel = d * uSpeed * (1.0 + uSpeedVar * (rnd() * 2.0 - 1.0));
-    float jt = uDt * rnd();
+    float jt = (k < uSpawnRate ? uDt : 0.0) * rnd(); // burst particles aren't time-jittered
     P = vec4(uEPos + p + vel * jt, jt);
     V = vec4(vel, uLife * (1.0 + uLifeVar * (rnd() * 2.0 - 1.0)));
     A = vec4(max(1e-4, uPSize * (1.0 + uPSizeVar * (rnd() * 2.0 - 1.0))), rnd() * TAU * uRandRot,
@@ -353,7 +355,6 @@ export class GpuSim {
   private mat: THREE.RawShaderMaterial;
   private emitter: GpuEmitter;
   private counter: GpuCounter;
-  private frame = 0;
   time = 0;
 
   constructor(private renderer: THREE.WebGLRenderer, public spec: LayerSpec) {
@@ -376,8 +377,8 @@ export class GpuSim {
       fragmentShader: SIM_FRAG,
       uniforms: {
         tPos: u(null), tVel: u(null), tAttr: u(null), tPerm: u(permTexture()),
-        uTexW: u(this.side), uCap: u(this.cap), uSpawnStart: u(0), uSpawnCount: u(0),
-        uFrame: u(0), uSeed: u((spec.seed >>> 0) * 2654435761 >>> 0), uDt: u(0), uTime: u(0),
+        uTexW: u(this.side), uCap: u(this.cap), uSpawnStart: u(0), uSpawnCount: u(0), uSpawnRate: u(0),
+        uSerial: u(0), uSeed: u(seedKey(spec.seed)), uDt: u(0), uTime: u(0),
         uShape: u(1), uRadial: u(0), uEPos: u(new THREE.Vector3()),
         uSize: u(0), uSurface: u(0), uLife: u(1), uLifeVar: u(0), uSpeed: u(0), uSpeedVar: u(0), uSpread: u(0),
         uPSize: u(1), uPSizeVar: u(0), uTemp: u(1), uTempVar: u(0), uCool: u(1), uSpin: u(0), uRandRot: u(1),
@@ -415,7 +416,6 @@ export class GpuSim {
   }
 
   reset() {
-    this.frame = 0;
     this.time = 0;
     this.emitter.reset();
     this.counter?.invalidate();
@@ -458,7 +458,8 @@ export class GpuSim {
     this.time += dt;
     u.uSpawnStart.value = range.start;
     u.uSpawnCount.value = range.count;
-    u.uFrame.value = this.frame++;
+    u.uSpawnRate.value = range.rate;
+    u.uSerial.value = range.serial;
     u.uDt.value = dt;
     u.uTime.value = this.time;
     u.uShape.value = Math.max(0, SHAPES.indexOf(ev.str(E, 'shape')));

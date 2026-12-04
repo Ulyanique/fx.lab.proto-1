@@ -1,4 +1,4 @@
-import { CURL, curl, mulberry32, perlin } from './noise';
+import { CURL, ParticleRng, curl, perlin, seedKey } from './noise';
 import type { Evaluator } from './evaluator';
 
 export interface ChainItem { id: string; type: string }
@@ -87,9 +87,12 @@ export class ParticleSystem {
   time = 0;
   private acc = 0;
   private burstDone = false;
-  private rng: () => number;
+  /** particles emitted so far: particle #serial draws from its own random stream (same as on the GPU) */
+  private serial = 0;
+  private key: number;
+  private prng = new ParticleRng();
 
-  constructor(public cap: number, private seed: number) {
+  constructor(public cap: number, seed: number) {
     this.pos = new Float32Array(cap * 3);
     this.vel = new Float32Array(cap * 3);
     this.data = new Float32Array(cap * 4);
@@ -98,7 +101,7 @@ export class ParticleSystem {
     this.life = new Float32Array(cap);
     this.size0 = new Float32Array(cap);
     this.spin = new Float32Array(cap);
-    this.rng = mulberry32(seed);
+    this.key = seedKey(seed);
   }
 
   reset() {
@@ -106,7 +109,7 @@ export class ParticleSystem {
     this.time = 0;
     this.acc = 0;
     this.burstDone = false;
-    this.rng = mulberry32(this.seed);
+    this.serial = 0;
   }
 
   private remove(i: number) {
@@ -122,7 +125,7 @@ export class ParticleSystem {
   step(dt: number, chain: ChainItem[], ev: Evaluator) {
     const E = chain[0].id;
     const N = (k: string) => ev.num(E, k);
-    const r = this.rng;
+    const r = this.prng.next;
     const shape = ev.str(E, 'shape');
     const radial = ev.str(E, 'dirMode') === 'Radial';
     const size = N('size'), surface = N('surface');
@@ -135,9 +138,13 @@ export class ParticleSystem {
     const spin = N('spin'), randRot = N('randRot');
     const cosSpread = Math.cos(Math.min(spread, Math.PI));
 
+    // Draw order must match the GPU spawn code in gpusim.ts exactly.
     const spawn = (jitter: number) => {
+      const serial = this.serial;
+      this.serial = (serial + 1) >>> 0;
       if (this.n >= this.cap) return;
       const i = this.n++;
+      this.prng.start(this.key, serial);
       let x = 0, y = 0, z = 0, nx = 0, ny = 0, nz = 0;
       const unit = () => {
         const u = r() * 2 - 1, a = r() * TAU, s = Math.sqrt(1 - u * u);
@@ -172,12 +179,14 @@ export class ParticleSystem {
       this.age[i] = jt;
       const s0 = psize * (1 + psizeVar * (r() * 2 - 1));
       this.size0[i] = Math.max(1e-4, s0);
-      this.temp[i] = Math.max(0, temp * (1 + tempVar * (r() * 2 - 1)));
-      this.spin[i] = spin * (r() * 2 - 1);
       this.data[i * 4] = this.size0[i];
       this.data[i * 4 + 1] = r() * TAU * randRot;
+      this.temp[i] = Math.max(0, temp * (1 + tempVar * (r() * 2 - 1)));
       this.data[i * 4 + 2] = 0;
       this.data[i * 4 + 3] = r();
+      // spin direction/rate from the stored seed, in float32 like the shader: fract(seed · 7919.123)
+      const q = Math.fround(this.data[i * 4 + 3] * Math.fround(7919.123));
+      this.spin[i] = spin * ((q - Math.floor(q)) * 2 - 1);
     };
 
     // ---- emission ----
