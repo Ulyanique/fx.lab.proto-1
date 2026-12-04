@@ -9,7 +9,8 @@ import { DEFS, RENDER_TYPES, defaultParams } from './defs';
 import { Evaluator } from './evaluator';
 import { getNoiseTile } from './noise';
 import { PARTICLE_FRAG, PARTICLE_VERT, FILM_FRAG, FILM_VERT } from './shaders';
-import { ParticleSystem, type ChainItem } from './sim';
+import { SimClient, type SimFrame } from './simclient';
+import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, compileGraph, graphSig, type View } from './simcore';
 import type { Graph, RampStop } from './types';
 
 export const runtime = {
@@ -18,7 +19,12 @@ export const runtime = {
   fps: 0,
   total: 0,
   time: 0,
+  /** wall-clock ms the last simulation step took */
+  simMs: 0,
+  simMode: 'worker' as 'worker' | 'main',
 };
+
+type Freed = { id: string; sig: string; buf: Float32Array };
 
 function buildRamp(stops: RampStop[]): Uint16Array {
   const s = [...stops].sort((a, b) => a.p - b.p).map((x) => ({ p: x.p, c: new THREE.Color(x.c) }));
@@ -42,35 +48,27 @@ function buildRamp(stops: RampStop[]): Uint16Array {
 
 type Shared = Record<string, THREE.IUniform>;
 
+/** One particle layer on the GPU. Particle state lives in the simulation (worker); this only renders it. */
 class Layer {
   mesh: THREE.Mesh;
   geo: THREE.InstancedBufferGeometry;
   mat: THREE.ShaderMaterial;
-  sys: ParticleSystem;
   rampTex: THREE.DataTexture;
   rampKey = '';
-  private aPos: THREE.InstancedBufferAttribute;
-  private aVel: THREE.InstancedBufferAttribute;
-  private aData: THREE.InstancedBufferAttribute;
-  private aTemp: THREE.InstancedBufferAttribute;
-  private keys: Float64Array;
+  n = 0;
+  private ib: THREE.InstancedInterleavedBuffer;
 
-  constructor(public id: string, public chain: ChainItem[], cap: number, seed: number, public sig: string, shared: Shared) {
-    this.sys = new ParticleSystem(cap, seed);
-    this.keys = new Float64Array(cap);
+  constructor(public id: string, public cap: number, public sig: string, shared: Shared) {
     const g = (this.geo = new THREE.InstancedBufferGeometry());
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
     g.setIndex([0, 1, 2, 0, 2, 3]);
-    const mk = (n: number, name: string) => {
-      const a = new THREE.InstancedBufferAttribute(new Float32Array(cap * n), n);
-      a.setUsage(THREE.DynamicDrawUsage);
-      g.setAttribute(name, a);
-      return a;
-    };
-    this.aPos = mk(3, 'iPos');
-    this.aVel = mk(3, 'iVel');
-    this.aData = mk(4, 'iData');
-    this.aTemp = mk(1, 'iTemp');
+    // single interleaved buffer → one GPU upload per frame
+    this.ib = new THREE.InstancedInterleavedBuffer(new Float32Array(cap * STRIDE), STRIDE, 1);
+    this.ib.setUsage(THREE.DynamicDrawUsage);
+    g.setAttribute('iPos', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_POS));
+    g.setAttribute('iVel', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_VEL));
+    g.setAttribute('iData', new THREE.InterleavedBufferAttribute(this.ib, 4, OFF_DATA));
+    g.setAttribute('iTemp', new THREE.InterleavedBufferAttribute(this.ib, 1, OFF_TEMP));
     g.instanceCount = 0;
 
     this.rampTex = new THREE.DataTexture(new Uint16Array(256 * 4), 256, 1, THREE.RGBAFormat, THREE.HalfFloatType);
@@ -132,37 +130,22 @@ class Layer {
     }
   }
 
-  sync(cam: THREE.Camera, fwd: THREE.Vector3) {
-    const s = this.sys, n = s.n;
-    const sorted = this.mat.uniforms.uAdditive.value < 0.99 && n > 1;
-    const P = this.aPos.array as Float32Array, V = this.aVel.array as Float32Array;
-    const D = this.aData.array as Float32Array, T = this.aTemp.array as Float32Array;
-    let keys: Float64Array | null = null;
-    if (sorted) {
-      keys = this.keys.subarray(0, n);
-      const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
-      for (let i = 0; i < n; i++) {
-        const d = (s.pos[i * 3] - cx) * fwd.x + (s.pos[i * 3 + 1] - cy) * fwd.y + (s.pos[i * 3 + 2] - cz) * fwd.z;
-        const q = Math.max(0, Math.min(999999, (d * 1000) | 0));
-        keys[i] = (1e6 - q) * 65536 + i;
-      }
-      keys.sort();
-    }
-    for (let k = 0; k < n; k++) {
-      const i = keys ? keys[k] % 65536 : k;
-      P[k * 3] = s.pos[i * 3]; P[k * 3 + 1] = s.pos[i * 3 + 1]; P[k * 3 + 2] = s.pos[i * 3 + 2];
-      V[k * 3] = s.vel[i * 3]; V[k * 3 + 1] = s.vel[i * 3 + 1]; V[k * 3 + 2] = s.vel[i * 3 + 2];
-      D[k * 4] = s.data[i * 4]; D[k * 4 + 1] = s.data[i * 4 + 1]; D[k * 4 + 2] = s.data[i * 4 + 2]; D[k * 4 + 3] = s.data[i * 4 + 3];
-      T[k] = s.temp[i];
-    }
+  /**
+   * Swap in a freshly packed buffer from the simulation. Returns the previously attached buffer,
+   * which the GPU no longer needs once this frame is rendered.
+   */
+  install(buf: Float32Array, n: number): Float32Array | null {
+    if (buf.length !== this.ib.array.length) return null;
+    const prev = this.ib.array as Float32Array;
+    this.ib.array = buf;
+    this.n = n;
+    this.ib.clearUpdateRanges();
     if (n > 0) {
-      for (const a of [this.aPos, this.aVel, this.aData, this.aTemp]) {
-        a.clearUpdateRanges();
-        a.addUpdateRange(0, n * a.itemSize);
-        a.needsUpdate = true;
-      }
+      this.ib.addUpdateRange(0, n * STRIDE);
+      this.ib.needsUpdate = true;
     }
     this.geo.instanceCount = n;
+    return prev;
   }
 
   dispose() {
@@ -213,6 +196,8 @@ export class Stage {
   playing = true;
   t = 0;
   private layers = new Map<string, Layer>();
+  private sim = new SimClient();
+  private freed: Freed[] = [];
   private lightIds: string[] = [];
   private outId: string | undefined;
   private sig = '';
@@ -231,6 +216,7 @@ export class Stage {
   private shared: Shared;
   private ro: ResizeObserver;
   private fwd = new THREE.Vector3();
+  private view: View = { cam: [0, 0, 0], fwd: [0, 0, -1] };
   private outDefaults = defaultParams('output');
 
   constructor(private container: HTMLElement) {
@@ -331,9 +317,8 @@ export class Stage {
 
   setGraph(g: Graph) {
     this.ev.setGraph(g);
-    const sig =
-      g.nodes.map((n) => n.id + ':' + n.type + (n.type === 'emitter' ? ':' + n.params.max + ':' + n.params.seed : '')).join(',') +
-      '|' + g.links.map((l) => l.from + '>' + l.to + ':' + l.port).join(',');
+    this.sim.setGraph(g);
+    const sig = graphSig(g);
     if (sig !== this.sig) {
       this.sig = sig;
       this.dirty = true;
@@ -342,7 +327,9 @@ export class Stage {
 
   restart() {
     this.t = 0;
-    this.layers.forEach((l) => l.sys.reset());
+    this.sim.restart();
+    this.freed = [];
+    for (const L of this.layers.values()) L.install(new Float32Array(L.cap * STRIDE), 0);
   }
 
   capture(): string {
@@ -350,53 +337,40 @@ export class Stage {
     return this.renderer.domElement.toDataURL('image/png');
   }
 
-  private chainOf(renderId: string): ChainItem[] | null {
-    const items: ChainItem[] = [];
-    let cur = this.ev.upstream(renderId, 'in');
-    for (let guard = 0; cur && guard < 64; guard++) {
-      const n = this.ev.node(cur);
-      const d = n && DEFS[n.type];
-      if (!n || !d) return null;
-      items.push({ id: n.id, type: n.type });
-      if (d.cat === 'Emitter') return items.reverse();
-      if (d.cat !== 'Modifier') return null;
-      cur = this.ev.upstream(cur, 'in');
-    }
-    return null;
-  }
-
+  /** Mirror the simulation's layer set with GPU meshes (same compile rules → same ids/sigs). */
   private compile() {
-    const ev = this.ev, g = ev.graph;
-    const out = g.nodes.find((n) => n.type === 'output');
-    this.outId = out?.id;
-    const srcs = out ? g.links.filter((l) => l.to === out.id && l.port === 'in').map((l) => l.from) : [];
+    this.ev.frame(this.t);
+    const { outId, layers, lights } = compileGraph(this.ev);
+    this.outId = outId;
     const keep = new Set<string>();
-    const lights: string[] = [];
-    for (const sid of srcs) {
-      const n = ev.node(sid);
-      if (!n) continue;
-      if (n.type === 'light') { lights.push(sid); continue; }
-      if (n.type !== 'render') continue;
-      const chain = this.chainOf(sid);
-      if (!chain) continue;
-      const cap = Math.max(1, Math.min(40000, Math.round(ev.num(chain[0].id, 'max'))));
-      const seed = Math.round(ev.num(chain[0].id, 'seed'));
-      const sig = chain.map((c) => c.id + ':' + c.type).join('>') + '|' + cap + '|' + seed;
-      let L = this.layers.get(sid);
-      if (!L || L.sig !== sig) {
+    for (const spec of layers) {
+      let L = this.layers.get(spec.id);
+      if (!L || L.sig !== spec.sig) {
         if (L) { this.scene.remove(L.mesh); L.dispose(); }
-        L = new Layer(sid, chain, cap, seed, sig, this.shared);
-        L.sys.time = this.t;
-        this.layers.set(sid, L);
+        L = new Layer(spec.id, spec.cap, spec.sig, this.shared);
+        this.layers.set(spec.id, L);
         this.scene.add(L.mesh);
       }
-      keep.add(sid);
+      keep.add(spec.id);
     }
     for (const [id, L] of this.layers) {
-      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); }
+      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); runtime.counts.delete(id); }
     }
-    this.lightIds = lights.slice(0, 3);
+    this.lightIds = lights;
     this.dirty = false;
+  }
+
+  /** Attach a finished simulation frame to the meshes. */
+  private applyFrame(f: SimFrame) {
+    this.t = f.t;
+    runtime.simMs = f.ms;
+    for (const p of f.layers) {
+      const L = this.layers.get(p.id);
+      if (!L || L.sig !== p.sig) continue; // layer was rebuilt since the request — drop
+      const prev = L.install(p.buf, p.n);
+      if (prev) this.freed.push({ id: L.id, sig: L.sig, buf: prev });
+      runtime.counts.set(L.id, p.n);
+    }
   }
 
   private O(k: string): number {
@@ -473,32 +447,28 @@ export class Stage {
     const now = performance.now();
     const rawDt = (now - this.last) / 1000;
     this.last = now;
-    const dt = Math.min(rawDt, 1 / 20);
     this.fpsAcc += rawDt; this.fpsN++;
     if (this.fpsAcc > 0.5) { runtime.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; }
 
     const ev = this.ev;
-    ev.frame(this.t);
     if (this.dirty) this.compile();
 
+    // newest simulation result (from the worker, or computed synchronously in fallback mode)
+    const f = this.sim.poll();
+    if (f) this.applyFrame(f);
     const loop = this.O('loop');
-    if (this.playing) {
-      this.t += dt;
-      if (loop > 0 && this.t >= loop) { this.restart(); }
-      ev.frame(this.t);
-    }
+    if (loop > 0 && this.t >= loop) this.restart();
+
     runtime.time = this.t;
+    runtime.simMode = this.sim.mode;
+    ev.frame(this.t);
     this.shared.uTime.value = this.t;
     this.applyScene();
 
-    this.camera.getWorldDirection(this.fwd);
     let total = 0;
     for (const L of this.layers.values()) {
-      if (this.playing && dt > 0) L.sys.step(dt, L.chain, ev);
       L.updateParams(ev);
-      L.sync(this.camera, this.fwd);
-      runtime.counts.set(L.id, L.sys.n);
-      total += L.sys.n;
+      total += L.n;
     }
     runtime.total = total;
     for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') runtime.values.set(n.id, ev.value(n.id));
@@ -506,10 +476,21 @@ export class Stage {
     this.film.uniforms.uTime.value = now * 0.001;
     this.controls.update();
     this.composer.render();
+
+    // kick off the next step; buffers detached by this frame go back to the sim for reuse
+    this.camera.getWorldDirection(this.fwd);
+    const c = this.camera.position;
+    this.view.cam[0] = c.x; this.view.cam[1] = c.y; this.view.cam[2] = c.z;
+    this.view.fwd[0] = this.fwd.x; this.view.fwd[1] = this.fwd.y; this.view.fwd[2] = this.fwd.z;
+    const dt = this.playing ? Math.min(rawDt, MAX_ADVANCE) : 0;
+    const freed = this.freed;
+    this.freed = [];
+    this.sim.request(dt, { cam: [...this.view.cam], fwd: [...this.view.fwd] }, freed);
   }
 
   dispose() {
     cancelAnimationFrame(this.raf);
+    this.sim.dispose();
     this.ro.disconnect();
     this.layers.forEach((l) => l.dispose());
     this.controls.dispose();

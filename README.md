@@ -48,13 +48,22 @@ src/
     defs.ts       node catalogue, default params, normalizeGraph (import sanitizer)
     evaluator.ts  per-frame evaluation of Value nodes and param sockets
     sim.ts        CPU particle solver (emission, forces, integration, collisions)
-    stage.ts      three.js scene, instanced particle layers, post-processing
+    simcore.ts    DOM-free simulation core: graph → layers → depth-sorted, packed GPU buffers
+    sim.worker.ts Web Worker wrapper around SimCore
+    simclient.ts  main-thread client: worker messaging, buffer recycling, main-thread fallback
+    stage.ts      three.js scene, instanced particle layers (one interleaved buffer each), post-processing
     shaders.ts    particle + film-grain GLSL
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
   ui/             node editor, viewport, param controls, layout
   store.ts        zustand store: graph, selection, undo/redo, library, persistence
 ```
+
+### Threading
+
+The particle simulation runs in a **Web Worker**. Each frame, the renderer sends the time step and camera to the worker. The worker advances every layer, depth-sorts layers that aren't fully additive, packs each layer into one interleaved `Float32Array` (pos, vel, size/rot/age/seed, temp), and sends it back as a zero-copy transfer. When the renderer is done with a buffer, it returns it to the worker for reuse, so no allocations happen in steady state. Large frame deltas are split into sub-steps of at most 1/30 s. The viewport overlay shows the simulation time and mode (`SIM … · WORKER`). If a Worker can't be created or crashes, the same `SimCore` runs on the main thread (`· MAIN`).
+
+The worker is inlined into the bundle (`?worker&inline`), so the single-file build still works.
 
 ## CI
 

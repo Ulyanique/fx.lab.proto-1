@@ -1,4 +1,15 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// minimal in-memory localStorage (installed before the store module loads)
+vi.hoisted(() => {
+  const m = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => m.get(k) ?? null,
+    setItem: (k: string, v: string) => void m.set(k, String(v)),
+    removeItem: (k: string) => void m.delete(k),
+    clear: () => m.clear(),
+  };
+});
 import { PRESETS, clone } from '../engine/presets';
 import { extractFragment, useStore } from '../store';
 import { layoutNode } from '../ui/layout';
@@ -62,6 +73,12 @@ describe('store', () => {
     expect(Math.min(...p.map((n) => n.y))).toBe(2000);
     S().undo();
     expect(S().graph.nodes).toHaveLength(nodeCount);
+  });
+
+  it('clipboard is persisted to localStorage', () => {
+    S().copy(S().graph.nodes.map((n) => n.id));
+    const saved = JSON.parse(localStorage.getItem('fxlab.clipboard.v1')!);
+    expect(saved.nodes.length).toBe(S().graph.nodes.length - 1);
   });
 
   it('copying only the Output node is a no-op', () => {
