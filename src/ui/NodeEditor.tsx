@@ -134,7 +134,10 @@ function NodeView({ node, lay, selected, linkedPorts, outLinked, onHeadDown, onS
 
 function AddMenu({ x, y, onPick, onClose }: { x: number; y: number; onPick: (type: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('');
-  const items = DEF_LIST.filter((d) => d.title.toLowerCase().includes(q.toLowerCase()) || d.cat.toLowerCase().includes(q.toLowerCase()));
+  const hasOutput = useStore((s) => s.graph.nodes.some((n) => n.type === 'output'));
+  const ql = q.trim().toLowerCase();
+  const items = DEF_LIST.filter((d) => !(d.type === 'output' && hasOutput))
+    .filter((d) => d.title.toLowerCase().includes(ql) || d.cat.toLowerCase().includes(ql));
   const cats = ['Emitter', 'Modifier', 'Render', 'Value', 'Output'];
   return (
     <div className="fx-menu" style={{ left: x, top: y }} onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
@@ -221,7 +224,7 @@ export function NodeEditor() {
       const s = useStore.getState();
       const mod = e.ctrlKey || e.metaKey;
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        s.removeNodes(s.selected.filter((id) => s.graph.nodes.find((n) => n.id === id)?.type !== 'output'));
+        s.removeNodes(s.selected); // store keeps the Output node
       } else if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); s.duplicate(s.selected); }
       else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? s.redo() : s.undo(); }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); s.redo(); }

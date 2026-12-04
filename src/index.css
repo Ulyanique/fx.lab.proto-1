@@ -16,6 +16,7 @@ button { font: inherit; cursor: pointer; }
 .fx-top { height: 34px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 14px; border-bottom: 1px solid #1c1c1c; background: #0a0a0a; }
 .fx-top button, .fx-presets { height: 100%; padding: 0 9px; background: none; border: 0; color: #7d7d7d; letter-spacing: .12em; font-size: 10px; text-transform: uppercase; outline: none; }
 .fx-top button:hover, .fx-presets:hover { color: #fff; }
+.fx-top button:disabled { opacity: .35; cursor: default; color: #7d7d7d; }
 .fx-presets { cursor: pointer; }
 .fx-presets option, .fx-presets optgroup { background: #101010; color: #ccc; text-transform: none; letter-spacing: 0; }
 .fx-logo { color: #fff; letter-spacing: .38em; font-size: 10px; margin-right: 14px; font-weight: 600; }

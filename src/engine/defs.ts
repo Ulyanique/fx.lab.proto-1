@@ -1,4 +1,4 @@
-import type { GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
+import type { GLink, GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
 
 type Extra = Partial<ParamDef>;
 const F = (key: string, label: string, def: number, min?: number, max?: number, step = 0.01, o: Extra = {}): ParamDef => ({
@@ -162,19 +162,103 @@ export function visibleParams(def: NodeDef, params: Record<string, ParamValue>):
   return def.params.filter((p) => !p.when || p.when.in.includes(String(params[p.when.key] ?? defaultParams(def.type)[p.when.key])));
 }
 
-/** Fill in missing params and drop unknown nodes — makes imported JSON safe. */
+const HEX = /^#[0-9a-f]{6}$/i;
+
+/** Coerce a raw (possibly hand-edited / imported) param value to the shape its def expects. */
+function sanitizeParam(p: ParamDef, v: unknown): ParamValue {
+  switch (p.type) {
+    case 'float': {
+      const x = typeof v === 'number' ? v : typeof v === 'string' ? parseFloat(v) : NaN;
+      if (!Number.isFinite(x)) return p.def;
+      let r = x;
+      if (p.min !== undefined) r = Math.max(p.min, r);
+      if (p.max !== undefined) r = Math.min(p.max, r);
+      return r;
+    }
+    case 'select':
+      return typeof v === 'string' && p.options?.includes(v) ? v : p.def;
+    case 'bool':
+      return typeof v === 'boolean' ? v : p.def;
+    case 'color':
+      return typeof v === 'string' && HEX.test(v) ? v.toLowerCase() : p.def;
+    case 'ramp': {
+      const def = (p.def as RampStop[]).map((s) => ({ ...s }));
+      if (!Array.isArray(v)) return def;
+      const stops = v
+        .filter((s): s is RampStop => !!s && typeof s.c === 'string' && HEX.test(s.c) && Number.isFinite(Number(s.p)))
+        .map((s) => ({ p: Math.max(0, Math.min(1, Number(s.p))), c: s.c.toLowerCase() }));
+      return stops.length ? stops : def;
+    }
+  }
+}
+
+/** Throws a readable error if `g` is clearly not an effect graph (used for user imports). */
+export function assertGraphLike(g: unknown): void {
+  if (!g || typeof g !== 'object' || !Array.isArray((g as { nodes?: unknown }).nodes)) {
+    throw new Error('Not an effect graph: expected an object with a "nodes" array');
+  }
+}
+
+/**
+ * Makes imported / persisted JSON safe:
+ * - drops unknown node types and duplicate ids
+ * - fills in missing params and coerces wrong-typed / out-of-range values
+ * - guarantees exactly one Output node
+ * - drops links that point to missing nodes/ports, mismatch socket types, or overfill single inputs
+ */
 export function normalizeGraph(g: any): Graph {
   const nodes: GNode[] = [];
-  for (const n of g?.nodes ?? []) {
-    if (!DEFS[n.type]) continue;
-    nodes.push({
-      id: String(n.id), type: n.type, x: Number(n.x) || 0, y: Number(n.y) || 0,
-      params: { ...defaultParams(n.type), ...(n.params ?? {}) }, collapsed: !!n.collapsed,
-    });
+  const seen = new Set<string>();
+  let hasOutput = false;
+  for (const n of Array.isArray(g?.nodes) ? g.nodes : []) {
+    const def = n && DEFS[n.type];
+    if (!def) continue;
+    const id = String(n.id ?? '');
+    if (!id || seen.has(id)) continue;
+    if (def.type === 'output') {
+      if (hasOutput) continue;
+      hasOutput = true;
+    }
+    seen.add(id);
+    const raw = n.params && typeof n.params === 'object' ? n.params : {};
+    const params: Record<string, ParamValue> = {};
+    for (const p of def.params) params[p.key] = sanitizeParam(p, raw[p.key]);
+    nodes.push({ id, type: n.type, x: Number(n.x) || 0, y: Number(n.y) || 0, params, collapsed: !!n.collapsed });
   }
-  const ids = new Set(nodes.map((n) => n.id));
-  const links = (g?.links ?? [])
-    .filter((l: any) => ids.has(l.from) && ids.has(l.to))
-    .map((l: any, i: number) => ({ id: String(l.id ?? 'l' + i), from: String(l.from), to: String(l.to), port: String(l.port ?? 'in') }));
-  return { version: 1, name: String(g?.name ?? 'Untitled'), nodes, links };
+  if (!hasOutput) {
+    const x = nodes.reduce((m, n) => Math.max(m, n.x + 270), 0);
+    let id = 'out';
+    while (seen.has(id)) id += '_';
+    nodes.push({ id, type: 'output', x, y: 0, params: defaultParams('output') });
+  }
+
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const linkIds = new Set<string>();
+  const filled = new Set<string>();
+  const links: GLink[] = [];
+  const rawLinks: any[] = Array.isArray(g?.links) ? g.links : [];
+  rawLinks.forEach((l, i) => {
+    const from = byId.get(String(l?.from)), to = byId.get(String(l?.to));
+    if (!from || !to || from.id === to.id) return;
+    const out = DEFS[from.type].out;
+    const tdef = DEFS[to.type];
+    const port = String(l.port ?? 'in');
+    let multi = false;
+    if (port === 'in') {
+      if (!tdef.in || tdef.in.type !== out) return;
+      multi = !!tdef.in.multi;
+    } else {
+      const p = tdef.params.find((q) => q.key === port);
+      if (!p || !isFloatSocket(p) || out !== 'float') return;
+    }
+    const slot = to.id + '|' + port;
+    const pair = from.id + '>' + slot;
+    if (filled.has(multi ? pair : slot)) return;
+    filled.add(multi ? pair : slot);
+    let id = String(l.id ?? 'l' + i);
+    while (linkIds.has(id)) id += '_';
+    linkIds.add(id);
+    links.push({ id, from: from.id, to: to.id, port });
+  });
+  return { version: 1, name: typeof g?.name === 'string' ? g.name : 'Untitled', nodes, links };
 }

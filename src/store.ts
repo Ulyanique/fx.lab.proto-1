@@ -20,10 +20,36 @@ function loadInitial(): Graph {
 function loadLib(): Record<string, Graph> {
   try {
     const s = localStorage.getItem(LS_LIB);
-    if (s) return JSON.parse(s);
+    if (s) {
+      const raw = JSON.parse(s);
+      if (raw && typeof raw === 'object') {
+        const out: Record<string, Graph> = {};
+        for (const [k, g] of Object.entries(raw)) out[k] = normalizeGraph(g);
+        return out;
+      }
+    }
   } catch { /* ignore */ }
   return {};
 }
+
+/** localStorage can throw (quota exceeded, private mode) — never let that crash the app. */
+function persist(key: string, value: unknown): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (e) {
+    console.warn('[fxlab] could not write to localStorage', e);
+    return false;
+  }
+}
+
+/** Keep only selected ids that still exist in the graph. */
+const pruneSelection = (g: Graph, sel: string[]) => {
+  const ids = new Set(g.nodes.map((n) => n.id));
+  return sel.filter((id) => ids.has(id));
+};
+
+const SINGLETON_TYPES = new Set(['output']);
 
 const uid = () => 'n' + Math.random().toString(36).slice(2, 8);
 
@@ -84,14 +110,14 @@ export const useStore = create<Store>((set, get) => ({
   undo: () => {
     const s = get();
     if (!s.past.length) return;
-    const prev = s.past[s.past.length - 1];
-    set({ graph: JSON.parse(prev), past: s.past.slice(0, -1), future: [...s.future, JSON.stringify(s.graph)] });
+    const prev: Graph = JSON.parse(s.past[s.past.length - 1]);
+    set({ graph: prev, selected: pruneSelection(prev, s.selected), past: s.past.slice(0, -1), future: [...s.future, JSON.stringify(s.graph)] });
   },
   redo: () => {
     const s = get();
     if (!s.future.length) return;
-    const nx = s.future[s.future.length - 1];
-    set({ graph: JSON.parse(nx), future: s.future.slice(0, -1), past: [...s.past, JSON.stringify(s.graph)] });
+    const nx: Graph = JSON.parse(s.future[s.future.length - 1]);
+    set({ graph: nx, selected: pruneSelection(nx, s.selected), future: s.future.slice(0, -1), past: [...s.past.slice(-60), JSON.stringify(s.graph)] });
   },
   loadGraph: (g) => set((s) => ({
     graph: normalizeGraph(g), selected: [], past: [...s.past.slice(-60), JSON.stringify(s.graph)], future: [],
@@ -99,6 +125,8 @@ export const useStore = create<Store>((set, get) => ({
   })),
   rename: (name) => set((s) => ({ graph: { ...s.graph, name } })),
   addNode: (type, x, y) => {
+    if (!DEFS[type]) return '';
+    if (SINGLETON_TYPES.has(type) && get().graph.nodes.some((n) => n.type === type)) return '';
     const id = uid();
     get().snapshot();
     set((s) => ({
@@ -108,9 +136,10 @@ export const useStore = create<Store>((set, get) => ({
     return id;
   },
   removeNodes: (ids) => {
-    if (!ids.length) return;
+    const g = get().graph;
+    const rm = new Set(ids.filter((id) => !SINGLETON_TYPES.has(g.nodes.find((n) => n.id === id)?.type ?? '')));
+    if (!rm.size) return;
     get().snapshot();
-    const rm = new Set(ids);
     set((s) => ({
       graph: {
         ...s.graph,
@@ -121,13 +150,14 @@ export const useStore = create<Store>((set, get) => ({
     }));
   },
   duplicate: (ids) => {
-    if (!ids.length) return;
+    const g = get().graph;
+    if (!g.nodes.some((n) => ids.includes(n.id) && !SINGLETON_TYPES.has(n.type))) return;
     get().snapshot();
     set((s) => {
       const map = new Map<string, string>();
       const copies: GNode[] = [];
       for (const n of s.graph.nodes) {
-        if (!ids.includes(n.id)) continue;
+        if (!ids.includes(n.id) || SINGLETON_TYPES.has(n.type)) continue;
         const id = uid();
         map.set(n.id, id);
         copies.push({ ...clone(n), id, x: n.x + 30, y: n.y + 30 });
@@ -180,24 +210,24 @@ export const useStore = create<Store>((set, get) => ({
   restart: () => set((s) => ({ restartTick: s.restartTick + 1 })),
   saveToLibrary: () => {
     const s = get();
-    const lib = { ...s.library, [s.graph.name || 'Untitled']: clone(s.graph) };
-    localStorage.setItem(LS_LIB, JSON.stringify(lib));
+    const lib = { ...s.library, [s.graph.name.trim() || 'Untitled']: clone(s.graph) };
+    if (!persist(LS_LIB, lib)) { alert('Could not save: browser storage is full or unavailable'); return; }
     set({ library: lib });
   },
   deleteFromLibrary: (name) => {
     const lib = { ...get().library };
     delete lib[name];
-    localStorage.setItem(LS_LIB, JSON.stringify(lib));
+    persist(LS_LIB, lib);
     set({ library: lib });
   },
   fit: () => set((s) => ({ fitTick: s.fitTick + 1 })),
 }));
 
-let timer: number | undefined;
+let timer: ReturnType<typeof setTimeout> | undefined;
 useStore.subscribe((s, p) => {
   if (s.graph === p.graph) return;
-  window.clearTimeout(timer);
-  timer = window.setTimeout(() => {
-    try { localStorage.setItem(LS_GRAPH, JSON.stringify(s.graph)); } catch { /* ignore */ }
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    persist(LS_GRAPH, s.graph);
   }, 400);
 });
