@@ -1,0 +1,136 @@
+import { useEffect, useRef, useState } from 'react';
+import { defaultParams } from './engine/defs';
+import { PRESETS, clone } from './engine/presets';
+import type { Graph } from './engine/types';
+import { useStore } from './store';
+import { NodeEditor } from './ui/NodeEditor';
+import { Viewport } from './ui/Viewport';
+
+function download(name: string, text: string) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function JsonModal({ onClose }: { onClose: () => void }) {
+  const graph = useStore((s) => s.graph);
+  const [text, setText] = useState(() => JSON.stringify(graph, null, 1));
+  const [err, setErr] = useState('');
+  return (
+    <div className="fx-modal" onPointerDown={onClose}>
+      <div className="fx-modal-box" onPointerDown={(e) => e.stopPropagation()}>
+        <div className="fx-modal-head">
+          <span>EFFECT JSON</span>
+          <span className="fx-err">{err}</span>
+          <button onClick={() => navigator.clipboard?.writeText(text)}>COPY</button>
+          <button
+            onClick={() => {
+              try {
+                useStore.getState().loadGraph(JSON.parse(text));
+                onClose();
+              } catch (e) {
+                setErr('invalid JSON');
+              }
+            }}
+          >APPLY</button>
+          <button onClick={onClose}>✕</button>
+        </div>
+        <textarea value={text} spellCheck={false} onChange={(e) => { setText(e.target.value); setErr(''); }} />
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const graph = useStore((s) => s.graph);
+  const playing = useStore((s) => s.playing);
+  const library = useStore((s) => s.library);
+  const [json, setJson] = useState(false);
+  const [split, setSplit] = useState(46);
+  const file = useRef<HTMLInputElement>(null);
+  const main = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(t.tagName)) return;
+      if (e.code === 'Space') { e.preventDefault(); const s = useStore.getState(); s.setPlaying(!s.playing); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const load = (g: Graph) => useStore.getState().loadGraph(clone(g));
+
+  const startSplit = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const mv = (ev: PointerEvent) => {
+      const r = main.current!.getBoundingClientRect();
+      setSplit(Math.max(18, Math.min(80, ((ev.clientX - r.left) / r.width) * 100)));
+    };
+    const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
+    window.addEventListener('pointermove', mv);
+    window.addEventListener('pointerup', up);
+  };
+
+  const saved = Object.keys(library);
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#070707] text-[#bdbdbd]">
+      <header className="fx-top">
+        <span className="fx-logo">FXLAB</span>
+        <input className="fx-name" value={graph.name} spellCheck={false} onChange={(e) => useStore.getState().rename(e.target.value)} />
+        <select
+          className="fx-presets"
+          value=""
+          onChange={(e) => {
+            const v = e.target.value;
+            if (PRESETS[v]) load(PRESETS[v]);
+            else if (library[v]) load(library[v]);
+          }}
+        >
+          <option value="">PRESETS</option>
+          <optgroup label="Built-in">
+            {Object.keys(PRESETS).map((k) => <option key={k} value={k}>{k}</option>)}
+          </optgroup>
+          {saved.length > 0 && (
+            <optgroup label="Saved">
+              {saved.map((k) => <option key={k} value={k}>{k}</option>)}
+            </optgroup>
+          )}
+        </select>
+        <button onClick={() => load({ version: 1, name: 'Untitled', links: [], nodes: [{ id: 'out', type: 'output', x: 0, y: 0, params: defaultParams('output') }] })}>NEW</button>
+        <button onClick={() => useStore.getState().saveToLibrary()}>SAVE</button>
+        {library[graph.name] && <button onClick={() => useStore.getState().deleteFromLibrary(graph.name)}>DEL</button>}
+        <button onClick={() => download((graph.name || 'effect') + '.fx.json', JSON.stringify(graph, null, 1))}>EXPORT</button>
+        <button onClick={() => file.current?.click()}>IMPORT</button>
+        <button onClick={() => setJson(true)}>JSON</button>
+        <input
+          ref={file} type="file" accept=".json,application/json" hidden
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            if (!f) return;
+            try { useStore.getState().loadGraph(JSON.parse(await f.text())); } catch { alert('Invalid effect file'); }
+          }}
+        />
+        <span className="flex-1" />
+        <button onClick={() => useStore.getState().undo()}>UNDO</button>
+        <button onClick={() => useStore.getState().setPlaying(!playing)}>{playing ? 'PAUSE' : 'PLAY'}</button>
+        <button onClick={() => useStore.getState().restart()}>RESTART</button>
+      </header>
+      <div ref={main} className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <div className="fx-vp h-[45%] w-full md:h-full md:w-[var(--vw)]" style={{ ['--vw' as string]: split + '%' }}>
+          <Viewport />
+        </div>
+        <div className="fx-split hidden md:block" onPointerDown={startSplit} />
+        <div className="relative flex min-h-0 min-w-0 flex-1">
+          <NodeEditor />
+        </div>
+      </div>
+      {json && <JsonModal onClose={() => setJson(false)} />}
+    </div>
+  );
+}
