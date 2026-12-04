@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DEFS, DEF_LIST } from '../engine/defs';
 import { runtime } from '../engine/stage';
+import { probeGpuSim } from '../engine/gpuemit';
 import type { GNode, PortType, RampStop } from '../engine/types';
 import { useStore } from '../store';
 import { BoolField, ColorField, NumField, RampField, SelectField } from './controls';
@@ -58,7 +59,11 @@ function Count({ id }: { id: string }) {
 }
 
 function subtitle(n: GNode): string {
-  if (n.type === 'emitter') return String(n.params.shape);
+  if (n.type === 'emitter') {
+    const shape = String(n.params.shape ?? 'Sphere');
+    if (n.params.sim !== 'GPU') return shape;
+    return shape + (probeGpuSim() ? ' · GPU' : ' · GPU→CPU');
+  }
   if (n.type === 'math') return String(n.params.op);
   return '';
 }

@@ -18,8 +18,11 @@ export const MAX_SUBSTEP = 1 / 30;
 /** Sim never advances more than this per call (tab was hidden, worker stalled, …). */
 export const MAX_ADVANCE = 1 / 10;
 export const MAX_PARTICLES = 40000;
+/** Limit for GPU-simulated layers (1024² state texels). */
+export const GPU_MAX_PARTICLES = 1 << 20;
 
-export interface LayerSpec { id: string; chain: ChainItem[]; cap: number; seed: number; sig: string }
+/** `gpu`: simulated on the GPU by the renderer (the CPU core skips it). */
+export interface LayerSpec { id: string; chain: ChainItem[]; cap: number; seed: number; sig: string; gpu: boolean }
 
 /** Follows render.in upstream through modifiers to an emitter. Returns [emitter, ...modifiers] or null. */
 export function chainOf(ev: Evaluator, renderId: string): ChainItem[] | null {
@@ -37,8 +40,11 @@ export function chainOf(ev: Evaluator, renderId: string): ChainItem[] | null {
   return null;
 }
 
-/** Which particle layers and lights the Output node renders. Shared by the renderer and the sim. */
-export function compileGraph(ev: Evaluator): { outId?: string; layers: LayerSpec[]; lights: string[] } {
+/**
+ * Which particle layers and lights the Output node renders. Shared by the renderer and the sim — both must
+ * pass the same `gpuOk` so layer ids/sigs agree. Emitters set to GPU fall back to CPU when `gpuOk` is false.
+ */
+export function compileGraph(ev: Evaluator, gpuOk = false): { outId?: string; layers: LayerSpec[]; lights: string[] } {
   const g = ev.graph;
   const out = g.nodes.find((n) => n.type === 'output');
   const srcs = out ? g.links.filter((l) => l.to === out.id && l.port === 'in').map((l) => l.from) : [];
@@ -51,10 +57,14 @@ export function compileGraph(ev: Evaluator): { outId?: string; layers: LayerSpec
     if (n.type !== 'render') continue;
     const chain = chainOf(ev, sid);
     if (!chain) continue;
-    const cap = Math.max(1, Math.min(MAX_PARTICLES, Math.round(ev.num(chain[0].id, 'max'))));
-    const seed = Math.round(ev.num(chain[0].id, 'seed'));
-    const sig = chain.map((c) => c.id + ':' + c.type).join('>') + '|' + cap + '|' + seed;
-    layers.push({ id: sid, chain, cap, seed, sig });
+    const E = chain[0].id;
+    const gpu = gpuOk && ev.str(E, 'sim') === 'GPU';
+    const cap = gpu
+      ? Math.max(1, Math.min(GPU_MAX_PARTICLES, Math.round(ev.num(E, 'gpuCount'))))
+      : Math.max(1, Math.min(MAX_PARTICLES, Math.round(ev.num(E, 'max'))));
+    const seed = Math.round(ev.num(E, 'seed'));
+    const sig = chain.map((c) => c.id + ':' + c.type).join('>') + '|' + cap + '|' + seed + (gpu ? '|gpu' : '');
+    layers.push({ id: sid, chain, cap, seed, sig, gpu });
   }
   return { outId: out?.id, layers, lights: lights.slice(0, 3) };
 }
@@ -62,7 +72,7 @@ export function compileGraph(ev: Evaluator): { outId?: string; layers: LayerSpec
 /** Cheap structural signature: changes only when the set of nodes/links or emitter capacity/seed changes. */
 export function graphSig(g: Graph): string {
   return (
-    g.nodes.map((n) => n.id + ':' + n.type + (n.type === 'emitter' ? ':' + n.params.max + ':' + n.params.seed : '')).join(',') +
+    g.nodes.map((n) => n.id + ':' + n.type + (n.type === 'emitter' ? ':' + n.params.max + ':' + n.params.seed + ':' + n.params.sim + ':' + n.params.gpuCount : '')).join(',') +
     '|' + g.links.map((l) => l.from + '>' + l.to + ':' + l.port).join(',')
   );
 }
@@ -94,6 +104,12 @@ export class SimCore {
   private layers = new Map<string, SimLayer>();
   private sig = '';
   private dirty = true;
+  /** Renderer can simulate GPU layers → skip them here. */
+  private gpuOk = false;
+
+  setGpu(ok: boolean) {
+    if (ok !== this.gpuOk) { this.gpuOk = ok; this.dirty = true; }
+  }
 
   setGraph(g: Graph) {
     this.ev.setGraph(g);
@@ -114,9 +130,10 @@ export class SimCore {
 
   private compile() {
     this.ev.frame(this.t);
-    const { layers } = compileGraph(this.ev);
+    const { layers } = compileGraph(this.ev, this.gpuOk);
     const keep = new Set<string>();
     for (const spec of layers) {
+      if (spec.gpu) continue;
       const L = this.layers.get(spec.id);
       if (!L || L.spec.sig !== spec.sig) {
         const nl = new SimLayer(spec);
@@ -181,6 +198,7 @@ export class SimCore {
 // ---------- worker protocol ----------
 export type ToSim =
   | { type: 'graph'; graph: Graph }
+  | { type: 'gpu'; ok: boolean }
   | { type: 'restart'; epoch: number }
   | { type: 'step'; epoch: number; dt: number; view: View; recycle: { id: string; sig: string; buf: Float32Array }[] };
 

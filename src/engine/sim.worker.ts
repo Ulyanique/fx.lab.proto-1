@@ -10,6 +10,9 @@ self.onmessage = (e: MessageEvent<ToSim>) => {
     case 'graph':
       core.setGraph(m.graph);
       break;
+    case 'gpu':
+      core.setGpu(m.ok);
+      break;
     case 'restart':
       epoch = m.epoch;
       core.restart();

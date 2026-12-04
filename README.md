@@ -41,6 +41,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
 | Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
 | Snapshot | `PNG` in the viewport |
+| GPU particles | Emitter › Simulation = `GPU`: the layer is simulated on the graphics card, up to ~1M particles (`GPU Count`). `Density ×` multiplies Rate and Burst, so an effect tuned on the CPU can be scaled up as is. The node shows `· GPU`. Where float render targets aren't available it shows `· GPU→CPU` and runs on the CPU instead |
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
 
@@ -57,7 +58,9 @@ src/
     sim.worker.ts Web Worker wrapper around SimCore
     simclient.ts  main-thread client: worker messaging, buffer recycling, main-thread fallback
     stage.ts      three.js scene, instanced particle layers (one interleaved buffer each), post-processing
-    shaders.ts    particle + film-grain GLSL
+    gpusim.ts     GPU particle solver: ping-pong float textures, spawn + forces + collisions in a fragment shader
+    gpuemit.ts    emission bookkeeping for GPU layers (ring-buffer spawn ranges, live count)
+    shaders.ts    particle + film-grain GLSL (attribute-fed and texture-fed vertex variants)
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
   ui/             node editor, viewport, param controls, layout
@@ -73,6 +76,17 @@ Store updates are immutable, so the undo/redo stacks hold **references** to prev
 The particle simulation runs in a **Web Worker**. Each frame, the renderer sends the time step and camera to the worker. The worker advances every layer, depth-sorts layers that aren't fully additive, packs each layer into one interleaved `Float32Array` (pos, vel, size/rot/age/seed, temp), and sends it back as a zero-copy transfer. When the renderer is done with a buffer, it returns it to the worker for reuse, so no allocations happen in steady state. Large frame deltas are split into sub-steps of at most 1/30 s. The viewport overlay shows the simulation time and mode (`SIM … · WORKER`). If a Worker can't be created or crashes, the same `SimCore` runs on the main thread (`· MAIN`).
 
 The worker is inlined into the bundle (`?worker&inline`), so the single-file build still works.
+
+### GPU simulation
+
+Emitters set to `GPU` skip the worker entirely. Their state lives in three `RGBA32F` textures: position + age, velocity + life, and size/rotation/temperature/seed. Each sub-step, a fragment shader reads last frame's textures and writes the next frame's, with multiple render targets so it takes one draw call. Particles sit in a ring buffer. The CPU only decides how many to spawn this step (same rules as the CPU solver: rate, burst, delay, duration), and the shader respawns that wrapping slot range with a per-slot hash RNG. All modifiers are supported: Force, Drag, Turbulence (curl of simplex noise), Buoyancy, Vortex, Point Force, Wind, Ground and Size Over Life. The particle vertex shader reads the textures via `gl_InstanceID`, so particle data never round-trips to the CPU.
+
+Differences from the CPU path:
+- GPU layers aren't depth-sorted, which is fine for additive materials (fire, sparks, glow).
+- Turbulence uses a different noise function, so the motion is similar but not identical.
+- The particle count in the overlay (`GPU ~N`) is an estimate from the emission history.
+
+The simulation is deterministic, so offline renders are exactly repeatable.
 
 ## CI
 

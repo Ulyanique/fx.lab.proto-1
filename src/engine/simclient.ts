@@ -18,6 +18,7 @@ export class SimClient {
   private latest: SimFrame | null = null;
   private epoch = 0;
   private graph: Graph | null = null;
+  private gpuOk = false;
 
   constructor() {
     try {
@@ -44,11 +45,19 @@ export class SimClient {
     this.mode = 'main';
     this.busy = false;
     this.local = new SimCore();
+    this.local.setGpu(this.gpuOk);
     if (this.graph) this.local.setGraph(this.graph);
   }
 
   private post(m: ToSim, transfer: Transferable[] = []) {
     this.worker!.postMessage(m, transfer);
+  }
+
+  /** Tell the sim which layers the renderer simulates on the GPU itself. */
+  setGpu(ok: boolean) {
+    this.gpuOk = ok;
+    if (this.worker) this.post({ type: 'gpu', ok });
+    else this.local!.setGpu(ok);
   }
 
   setGraph(g: Graph) {

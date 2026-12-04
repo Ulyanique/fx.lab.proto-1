@@ -9,7 +9,7 @@ export function Viewport() {
   const graph = useStore((s) => s.graph);
   const playing = useStore((s) => s.playing);
   const restartTick = useStore((s) => s.restartTick);
-  const [stats, setStats] = useState({ fps: 0, total: 0, time: 0, simMs: 0, simMode: 'worker' });
+  const [stats, setStats] = useState({ fps: 0, total: 0, time: 0, simMs: 0, simMode: 'worker', gpuTotal: 0, gpuSim: false });
   const [orbit, setOrbit] = useState(false);
   const [err, setErr] = useState('');
   const [rec, setRec] = useState<Recording | null>(null);
@@ -65,7 +65,7 @@ export function Viewport() {
     stage.current = s;
     s.setGraph(useStore.getState().graph);
     s.playing = useStore.getState().playing;
-    const t = setInterval(() => setStats({ fps: runtime.fps, total: runtime.total, time: runtime.time, simMs: runtime.simMs, simMode: runtime.simMode }), 300);
+    const t = setInterval(() => setStats({ fps: runtime.fps, total: runtime.total, time: runtime.time, simMs: runtime.simMs, simMode: runtime.simMode, gpuTotal: runtime.gpuTotal, gpuSim: runtime.gpuSim }), 300);
     return () => {
       clearInterval(t);
       s.dispose();
@@ -89,6 +89,11 @@ export function Viewport() {
         <span title={stats.simMode === 'worker' ? 'Particle simulation runs in a Web Worker' : 'Web Worker unavailable — simulating on the main thread'}>
           SIM {stats.simMs.toFixed(1)}ms {stats.simMode === 'worker' ? '· WORKER' : '· MAIN'}
         </span>
+        {stats.gpuTotal > 0 && (
+          <span title="Particles simulated on the GPU (Emitter › Simulation = GPU); count is approximate">
+            GPU ~{stats.gpuTotal.toLocaleString('en-US')}
+          </span>
+        )}
       </div>
       <div className="fx-vbtns">
         <button onClick={() => stage.current?.frameCamera()}>FRAME</button>

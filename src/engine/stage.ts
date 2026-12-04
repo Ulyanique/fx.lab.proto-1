@@ -8,9 +8,10 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { DEFS, RENDER_TYPES, defaultParams } from './defs';
 import { Evaluator } from './evaluator';
 import { getNoiseTile } from './noise';
-import { PARTICLE_FRAG, PARTICLE_VERT, FILM_FRAG, FILM_VERT } from './shaders';
+import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT } from './shaders';
+import { GpuSim, gpuSimSupported } from './gpusim';
 import { SimClient, type SimFrame } from './simclient';
-import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type View } from './simcore';
+import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
 import { buildZip, type ZipEntry } from '../utils/zip';
 import type { Graph, RampStop } from './types';
 
@@ -23,6 +24,10 @@ export const runtime = {
   /** wall-clock ms the last simulation step took */
   simMs: 0,
   simMode: 'worker' as 'worker' | 'main',
+  /** float render targets available → emitters set to GPU run on the GPU */
+  gpuSim: false,
+  /** live particles in GPU layers (approximate) */
+  gpuTotal: 0,
 };
 
 type Freed = { id: string; sig: string; buf: Float32Array };
@@ -102,8 +107,13 @@ function buildRamp(stops: RampStop[]): Uint16Array {
 
 type Shared = Record<string, THREE.IUniform>;
 
-/** One particle layer on the GPU. Particle state lives in the simulation (worker); this only renders it. */
+/**
+ * One particle layer on the GPU. CPU layers: state lives in the simulation (worker) and arrives as packed
+ * buffers. GPU layers: state lives in float textures owned by `gpu`, read directly by the vertex shader.
+ */
 class Layer {
+  gpu: GpuSim | null = null;
+  private sol = new THREE.Vector4();
   mesh: THREE.Mesh;
   geo: THREE.InstancedBufferGeometry;
   mat: THREE.ShaderMaterial;
@@ -111,30 +121,46 @@ class Layer {
   rampKey = '';
   n = 0;
   private ib: THREE.InstancedInterleavedBuffer;
+  readonly id: string;
+  readonly cap: number;
+  readonly sig: string;
 
-  constructor(public id: string, public cap: number, public sig: string, shared: Shared) {
+  constructor(spec: LayerSpec, shared: Shared, renderer: THREE.WebGLRenderer) {
+    this.id = spec.id;
+    this.cap = spec.cap;
+    this.sig = spec.sig;
+    const cap = spec.cap;
     const g = (this.geo = new THREE.InstancedBufferGeometry());
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
     g.setIndex([0, 1, 2, 0, 2, 3]);
-    // single interleaved buffer → one GPU upload per frame
-    this.ib = new THREE.InstancedInterleavedBuffer(new Float32Array(cap * STRIDE), STRIDE, 1);
+    // single interleaved buffer → one GPU upload per frame (CPU layers only)
+    this.ib = new THREE.InstancedInterleavedBuffer(new Float32Array(spec.gpu ? STRIDE : cap * STRIDE), STRIDE, 1);
     this.ib.setUsage(THREE.DynamicDrawUsage);
-    g.setAttribute('iPos', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_POS));
-    g.setAttribute('iVel', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_VEL));
-    g.setAttribute('iData', new THREE.InterleavedBufferAttribute(this.ib, 4, OFF_DATA));
-    g.setAttribute('iTemp', new THREE.InterleavedBufferAttribute(this.ib, 1, OFF_TEMP));
-    g.instanceCount = 0;
+    if (spec.gpu) {
+      this.gpu = new GpuSim(renderer, spec);
+      g.instanceCount = this.gpu.cap; // dead slots are culled in the vertex shader
+    } else {
+      g.setAttribute('iPos', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_POS));
+      g.setAttribute('iVel', new THREE.InterleavedBufferAttribute(this.ib, 3, OFF_VEL));
+      g.setAttribute('iData', new THREE.InterleavedBufferAttribute(this.ib, 4, OFF_DATA));
+      g.setAttribute('iTemp', new THREE.InterleavedBufferAttribute(this.ib, 1, OFF_TEMP));
+      g.instanceCount = 0;
+    }
 
     this.rampTex = new THREE.DataTexture(new Uint16Array(256 * 4), 256, 1, THREE.RGBAFormat, THREE.HalfFloatType);
     this.rampTex.minFilter = this.rampTex.magFilter = THREE.LinearFilter;
     this.rampTex.generateMipmaps = false;
 
     const f = (v: number) => ({ value: v });
+    const gu: Shared = this.gpu
+      ? { tPos: { value: null }, tVel: { value: null }, tAttr: { value: null }, uTexW: { value: this.gpu.side }, uSOL: { value: this.sol } }
+      : {};
     this.mat = new THREE.ShaderMaterial({
-      vertexShader: PARTICLE_VERT,
+      vertexShader: this.gpu ? PARTICLE_VERT_GPU : PARTICLE_VERT,
       fragmentShader: PARTICLE_FRAG,
       uniforms: {
         ...shared,
+        ...gu,
         uRamp: { value: this.rampTex },
         uType: f(0), uRampSrc: f(0), uOpacity: f(1), uIntensity: f(1), uHdr: f(0), uAdditive: f(0),
         uFadeIn: f(0.1), uFadeOut: f(0.5), uErode: f(0.5), uDetail: f(1), uWarp: f(0.5), uScale: f(1),
@@ -175,6 +201,11 @@ class Layer {
     u.uSoft.value = N('soft');
     u.uStretch.value = ev.str(id, 'type') === 'Spark' ? N('stretch') : 0;
     this.mesh.renderOrder = 10 + N('order');
+    if (this.gpu) {
+      const [p, v, a] = this.gpu.textures;
+      u.tPos.value = p; u.tVel.value = v; u.tAttr.value = a;
+      this.gpu.sizeOverLife(ev, this.sol);
+    }
     const ramp = ev.param(id, 'ramp') as RampStop[];
     const key = JSON.stringify(ramp);
     if (key !== this.rampKey) {
@@ -189,7 +220,7 @@ class Layer {
    * which the GPU no longer needs once this frame is rendered.
    */
   install(buf: Float32Array, n: number): Float32Array | null {
-    if (buf.length !== this.ib.array.length) return null;
+    if (this.gpu || buf.length !== this.ib.array.length) return null;
     const prev = this.ib.array as Float32Array;
     this.ib.array = buf;
     this.n = n;
@@ -202,10 +233,25 @@ class Layer {
     return prev;
   }
 
+  /** GPU layers: advance the texture simulation to stage time `t` (resets when time goes backwards). */
+  stepGpu(t: number, ev: Evaluator) {
+    const g = this.gpu;
+    if (!g) return;
+    if (t < g.time - 1e-6) g.reset();
+    g.advanceTo(t, ev);
+    this.n = g.alive;
+  }
+
+  reset() {
+    if (this.gpu) { this.gpu.reset(); this.n = 0; }
+    else this.install(new Float32Array(this.cap * STRIDE), 0);
+  }
+
   dispose() {
     this.geo.dispose();
     this.mat.dispose();
     this.rampTex.dispose();
+    this.gpu?.dispose();
   }
 }
 
@@ -273,6 +319,7 @@ export class Stage {
   private view: View = { cam: [0, 0, 0], fwd: [0, 0, -1] };
   private rec: { r: MediaRecorder; info: Recording; stream: MediaStream; timer: number } | null = null;
   private offline = false;
+  private gpuOk = false;
   /** called when a recording stops on its own (loop finished / time limit) */
   onRecordingEnd?: () => void;
   private outDefaults = defaultParams('output');
@@ -283,6 +330,9 @@ export class Stage {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.gpuOk = gpuSimSupported(this.renderer);
+    runtime.gpuSim = this.gpuOk;
+    this.sim.setGpu(this.gpuOk);
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.display = 'block';
 
@@ -388,7 +438,7 @@ export class Stage {
     this.t = 0;
     this.sim.restart();
     this.freed = [];
-    for (const L of this.layers.values()) L.install(new Float32Array(L.cap * STRIDE), 0);
+    for (const L of this.layers.values()) L.reset();
   }
 
   get recording(): Recording | null {
@@ -442,14 +492,15 @@ export class Stage {
   /** Mirror the simulation's layer set with GPU meshes (same compile rules → same ids/sigs). */
   private compile() {
     this.ev.frame(this.t);
-    const { outId, layers, lights } = compileGraph(this.ev);
+    const { outId, layers, lights } = compileGraph(this.ev, this.gpuOk);
     this.outId = outId;
     const keep = new Set<string>();
     for (const spec of layers) {
       let L = this.layers.get(spec.id);
       if (!L || L.sig !== spec.sig) {
         if (L) { this.scene.remove(L.mesh); L.dispose(); }
-        L = new Layer(spec.id, spec.cap, spec.sig, this.shared);
+        L = new Layer(spec, this.shared, this.renderer);
+        L.gpu?.startAt(this.t); // like new CPU layers: start empty at the current time
         this.layers.set(spec.id, L);
         this.scene.add(L.mesh);
       }
@@ -548,6 +599,9 @@ export class Stage {
   private draw(filmTime: number) {
     const ev = this.ev;
     runtime.time = this.t;
+    let gpuTotal = 0;
+    for (const L of this.layers.values()) if (L.gpu) { L.stepGpu(this.t, ev); gpuTotal += L.n; runtime.counts.set(L.id, L.n); }
+    runtime.gpuTotal = gpuTotal;
     ev.frame(this.t);
     this.shared.uTime.value = this.t;
     this.applyScene();
@@ -612,7 +666,8 @@ export class Stage {
       if (this.dirty) this.compile();
       this.t = 0;
       this.freed = [];
-      for (const L of this.layers.values()) L.install(new Float32Array(L.cap * STRIDE), 0);
+      for (const L of this.layers.values()) L.reset();
+      sim.setGpu(this.gpuOk);
       sim.setGraph(this.ev.graph);
       sim.restart();
 

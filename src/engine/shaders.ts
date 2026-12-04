@@ -45,6 +45,34 @@ void main() {
 }
 `;
 
+/**
+ * GPU-simulated variant: per-instance data comes from the simulation state textures (see gpusim.ts),
+ * indexed by gl_InstanceID, instead of instanced attributes. Dead slots collapse to a clipped point.
+ */
+export const PARTICLE_VERT_GPU = PARTICLE_VERT.replace(
+  /attribute vec3 iPos;\nattribute vec3 iVel;\nattribute vec4 iData;\nattribute float iTemp;\n/,
+  `uniform highp sampler2D tPos;
+uniform highp sampler2D tVel;
+uniform highp sampler2D tAttr;
+uniform int uTexW;
+uniform vec4 uSOL; // size over life: enabled, start, end, curve
+`,
+).replace(
+  'void main() {\n',
+  `void main() {
+  ivec2 tc = ivec2(gl_InstanceID % uTexW, gl_InstanceID / uTexW);
+  vec4 sP = texelFetch(tPos, tc, 0), sV = texelFetch(tVel, tc, 0), sA = texelFetch(tAttr, tc, 0);
+  if (sV.w <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
+  float a01 = clamp(sP.w / sV.w, 0.0, 1.0);
+  float sz = sA.x;
+  if (uSOL.x > 0.5) sz *= uSOL.y + (uSOL.z - uSOL.y) * pow(a01, uSOL.w);
+  vec3 iPos = sP.xyz;
+  vec3 iVel = sV.xyz;
+  vec4 iData = vec4(sz, sA.y, a01, sA.w);
+  float iTemp = sA.z;
+`,
+);
+
 export const PARTICLE_FRAG = /* glsl */ `
 uniform sampler2D uNoise;
 uniform sampler2D uRamp;
