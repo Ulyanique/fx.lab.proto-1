@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Stage, pickVideoMime, runtime, type Recording } from '../engine/stage';
 import { useStore } from '../store';
+import { RenderDialog } from './RenderDialog';
 
 export function Viewport() {
   const host = useRef<HTMLDivElement>(null);
@@ -12,6 +13,7 @@ export function Viewport() {
   const [orbit, setOrbit] = useState(false);
   const [err, setErr] = useState('');
   const [rec, setRec] = useState<Recording | null>(null);
+  const [renderOpen, setRenderOpen] = useState(false);
   const [recTime, setRecTime] = useState(0);
   const [canRecord] = useState(() => !!pickVideoMime());
 
@@ -91,6 +93,7 @@ export function Viewport() {
       <div className="fx-vbtns">
         <button onClick={() => stage.current?.frameCamera()}>FRAME</button>
         <button className={orbit ? 'on' : ''} onClick={() => setOrbit(!orbit)}>ORBIT</button>
+        <button title="Offline render: video or PNG sequence at any resolution, frame-exact" onClick={() => setRenderOpen(true)}>RENDER</button>
         {canRecord && (
           <button
             className={'fx-rec' + (rec ? ' on' : '')}
@@ -107,6 +110,7 @@ export function Viewport() {
           }}
         >PNG</button>
       </div>
+      {renderOpen && stage.current && <RenderDialog stage={stage.current} onClose={() => setRenderOpen(false)} />}
     </div>
   );
 }

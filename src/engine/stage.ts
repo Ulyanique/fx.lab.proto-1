@@ -10,7 +10,8 @@ import { Evaluator } from './evaluator';
 import { getNoiseTile } from './noise';
 import { PARTICLE_FRAG, PARTICLE_VERT, FILM_FRAG, FILM_VERT } from './shaders';
 import { SimClient, type SimFrame } from './simclient';
-import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, compileGraph, graphSig, type View } from './simcore';
+import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type View } from './simcore';
+import { buildZip, type ZipEntry } from '../utils/zip';
 import type { Graph, RampStop } from './types';
 
 export const runtime = {
@@ -39,6 +40,36 @@ export interface RecordOptions {
   bitrate?: number;
   /** hard stop after this many seconds of wall time */
   maxSeconds?: number;
+}
+
+export type OfflineFormat = 'webm' | 'mp4' | 'png';
+export interface OfflineOptions {
+  width: number;
+  height: number;
+  fps: number;
+  /** seconds of effect time */
+  duration: number;
+  format: OfflineFormat;
+  quality?: 'medium' | 'high' | 'very-high';
+  onProgress?: (done: number, total: number) => void;
+  signal?: AbortSignal;
+}
+export interface OfflineResult { blob: Blob; ext: string; frames: number; codec?: string }
+
+const VIDEO_CODECS: Record<'webm' | 'mp4', ('vp9' | 'vp8' | 'av1' | 'avc' | 'hevc')[]> = {
+  webm: ['vp9', 'vp8', 'av1'],
+  mp4: ['avc', 'hevc', 'av1'],
+};
+
+/** Which container formats this browser can encode at the given size (WebCodecs). */
+export async function supportedFormats(width: number, height: number): Promise<Record<OfflineFormat, string | null>> {
+  const res: Record<OfflineFormat, string | null> = { webm: null, mp4: null, png: 'png' };
+  if (typeof VideoEncoder === 'undefined') return res;
+  const { getFirstEncodableVideoCodec } = await import('mediabunny');
+  for (const f of ['webm', 'mp4'] as const) {
+    try { res[f] = await getFirstEncodableVideoCodec(VIDEO_CODECS[f], { width, height }); } catch { res[f] = null; }
+  }
+  return res;
 }
 
 export interface Recording {
@@ -241,6 +272,7 @@ export class Stage {
   private fwd = new THREE.Vector3();
   private view: View = { cam: [0, 0, 0], fwd: [0, 0, -1] };
   private rec: { r: MediaRecorder; info: Recording; stream: MediaStream; timer: number } | null = null;
+  private offline = false;
   /** called when a recording stops on its own (loop finished / time limit) */
   onRecordingEnd?: () => void;
   private outDefaults = defaultParams('output');
@@ -331,6 +363,7 @@ export class Stage {
   }
 
   resize() {
+    if (this.offline) return; // offline render owns the canvas size
     const w = this.container.clientWidth, h = this.container.clientHeight;
     if (w < 2 || h < 2) return;
     this.renderer.setSize(w, h);
@@ -511,6 +544,120 @@ export class Stage {
     this.film.uniforms.uAb.value = this.O('aberration');
   }
 
+  /** Evaluate params at the current time and render one frame. */
+  private draw(filmTime: number) {
+    const ev = this.ev;
+    runtime.time = this.t;
+    ev.frame(this.t);
+    this.shared.uTime.value = this.t;
+    this.applyScene();
+    let total = 0;
+    for (const L of this.layers.values()) {
+      L.updateParams(ev);
+      total += L.n;
+    }
+    runtime.total = total;
+    for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') runtime.values.set(n.id, ev.value(n.id));
+    this.film.uniforms.uTime.value = filmTime;
+    this.composer.render();
+  }
+
+  get rendering() { return this.offline; }
+
+  /**
+   * Deterministic offline render: fixed time step per frame, any resolution, independent of the live FPS.
+   * The live loop is paused meanwhile; the simulation runs synchronously on this thread for exact timing.
+   */
+  async renderOffline(o: OfflineOptions): Promise<OfflineResult> {
+    if (this.offline) throw new Error('A render is already in progress');
+    this.stopRecording();
+    this.offline = true;
+    cancelAnimationFrame(this.raf);
+    const canvas = this.renderer.domElement;
+    const prevPR = this.renderer.getPixelRatio();
+    const w = Math.max(16, Math.round(o.width / 2) * 2), h = Math.max(16, Math.round(o.height / 2) * 2); // encoders want even sizes
+    const fps = Math.max(1, Math.min(120, Math.round(o.fps)));
+    const total = Math.max(1, Math.round(o.duration * fps));
+    const pngs: ZipEntry[] = [];
+    let output: import('mediabunny').Output | null = null;
+    let source: import('mediabunny').CanvasSource | null = null;
+    let codec: string | undefined;
+    const sim = new SimCore();
+    try {
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(w, h, false);
+      this.composer.setPixelRatio(1);
+      this.composer.setSize(w, h);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.film.uniforms.uRes.value.set(w, h);
+
+      if (o.format !== 'png') {
+        const mb = await import('mediabunny');
+        codec = (await mb.getFirstEncodableVideoCodec(VIDEO_CODECS[o.format], { width: w, height: h })) ?? undefined;
+        if (!codec) throw new Error(`This browser cannot encode ${o.format.toUpperCase()} at ${w}×${h}`);
+        // explicit bitrate (bits per pixel per frame): mediabunny's Quality presets try quantizer mode first,
+        // which some VP9 encoders map to extremely low quality — a plain VBR target is predictable everywhere
+        const bpp = o.quality === 'medium' ? 0.06 : o.quality === 'very-high' ? 0.2 : 0.11;
+        const quality = Math.round(Math.min(120e6, Math.max(1e6, w * h * fps * bpp)));
+        output = new mb.Output({
+          format: o.format === 'mp4' ? new mb.Mp4OutputFormat({ fastStart: 'in-memory' }) : new mb.WebMOutputFormat(),
+          target: new mb.BufferTarget(),
+        });
+        source = new mb.CanvasSource(canvas, { codec: codec as 'vp9', bitrate: quality, keyFrameInterval: 2 });
+        output.addVideoTrack(source, { frameRate: fps });
+        await output.start();
+      }
+
+      if (this.dirty) this.compile();
+      this.t = 0;
+      this.freed = [];
+      for (const L of this.layers.values()) L.install(new Float32Array(L.cap * STRIDE), 0);
+      sim.setGraph(this.ev.graph);
+      sim.restart();
+
+      const dt = 1 / fps;
+      for (let i = 0; i < total; i++) {
+        if (o.signal?.aborted) throw new DOMException('Render cancelled', 'AbortError');
+        if (i > 0) sim.advance(dt);
+        this.camera.getWorldDirection(this.fwd);
+        const c = this.camera.position;
+        this.applyFrame({ epoch: 0, t: sim.t, ms: 0, layers: sim.pack({ cam: [c.x, c.y, c.z], fwd: [this.fwd.x, this.fwd.y, this.fwd.z] }) });
+        for (const f of this.freed) sim.recycle(f.id, f.sig, f.buf);
+        this.freed = [];
+        if (this.controls.autoRotate) this.controls.update(dt); else this.controls.update();
+        this.draw(i * dt);
+        // capture synchronously, right after rendering (drawing buffer is not preserved)
+        if (source) await source.add(i * dt, dt);
+        else {
+          const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
+          if (!blob) throw new Error('PNG encoding failed');
+          pngs.push({ name: `frame_${String(i).padStart(5, '0')}.png`, data: new Uint8Array(await blob.arrayBuffer()) });
+        }
+        o.onProgress?.(i + 1, total);
+        if (i % 2 === 1) await new Promise((r) => setTimeout(r, 0)); // keep the UI responsive
+      }
+
+      if (output) {
+        await output.finalize();
+        const buf = (output.target as import('mediabunny').BufferTarget).buffer!;
+        return { blob: new Blob([buf], { type: o.format === 'mp4' ? 'video/mp4' : 'video/webm' }), ext: o.format, frames: total, codec };
+      }
+      return { blob: new Blob([buildZip(pngs)], { type: 'application/zip' }), ext: 'zip', frames: total, codec: 'png' };
+    } catch (e) {
+      if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
+      throw e;
+    } finally {
+      this.renderer.setPixelRatio(prevPR);
+      this.composer.setPixelRatio(prevPR);
+      this.offline = false;
+      this.resize();
+      this.restart();
+      this.last = performance.now();
+      this.raf = requestAnimationFrame(this.loop);
+    }
+  }
+
   private loop() {
     this.raf = requestAnimationFrame(this.loop);
     const now = performance.now();
@@ -519,7 +666,6 @@ export class Stage {
     this.fpsAcc += rawDt; this.fpsN++;
     if (this.fpsAcc > 0.5) { runtime.fps = this.fpsN / this.fpsAcc; this.fpsAcc = 0; this.fpsN = 0; }
 
-    const ev = this.ev;
     if (this.dirty) this.compile();
 
     // newest simulation result (from the worker, or computed synchronously in fallback mode)
@@ -532,23 +678,9 @@ export class Stage {
       this.restart();
     }
 
-    runtime.time = this.t;
     runtime.simMode = this.sim.mode;
-    ev.frame(this.t);
-    this.shared.uTime.value = this.t;
-    this.applyScene();
-
-    let total = 0;
-    for (const L of this.layers.values()) {
-      L.updateParams(ev);
-      total += L.n;
-    }
-    runtime.total = total;
-    for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') runtime.values.set(n.id, ev.value(n.id));
-
-    this.film.uniforms.uTime.value = now * 0.001;
     this.controls.update();
-    this.composer.render();
+    this.draw(now * 0.001);
 
     // kick off the next step; buffers detached by this frame go back to the sim for reuse
     this.camera.getWorldDirection(this.fwd);

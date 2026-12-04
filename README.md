@@ -37,6 +37,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Play / pause | `Space` |
 | Save to library | `SAVE` or `Ctrl/⌘+S` (stored in `localStorage`) |
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
+| Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
 | Snapshot | `PNG` in the viewport |
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
