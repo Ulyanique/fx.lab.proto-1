@@ -9,7 +9,7 @@ const S = (key: string, label: string, options: string[], def: string, o: Extra 
   key, label, type: 'select', options, def, ...o,
 });
 const B = (key: string, label: string, def: boolean): ParamDef => ({ key, label, type: 'bool', def });
-const C = (key: string, label: string, def: string): ParamDef => ({ key, label, type: 'color', def });
+const C = (key: string, label: string, def: string, o: Extra = {}): ParamDef => ({ key, label, type: 'color', def, ...o });
 const R = (key: string, label: string, def: RampStop[]): ParamDef => ({ key, label, type: 'ramp', def });
 
 export const SHAPES = ['Point', 'Sphere', 'Hemisphere', 'Disc', 'Ring', 'Box'];
@@ -82,6 +82,19 @@ const list: NodeDef[] = [
     ] },
   { type: 'ground', title: 'Ground', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
     params: [F('height', 'Height', 0, -2, 10), F('bounce', 'Bounce', 0.4, 0, 1), F('friction', 'Friction', 0.3, 0, 1), B('kill', 'Kill On Hit', false)] },
+  { type: 'collider', title: 'Collider', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
+    params: [
+      S('shape', 'Shape', ['Sphere', 'Box'], 'Sphere', { socket: false }),
+      S('mode', 'Keep', ['Outside', 'Inside'], 'Outside', { socket: false }),
+      F('px', 'Pos X', 0, -20, 20), F('py', 'Pos Y', 1, -2, 20), F('pz', 'Pos Z', 0, -20, 20),
+      F('radius', 'Radius', 0.6, 0.01, 20, 0.01, { when: { key: 'shape', in: ['Sphere'] } }),
+      F('sx', 'Width', 1, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Box'] } }),
+      F('sy', 'Height', 1, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Box'] } }),
+      F('sz', 'Depth', 1, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Box'] } }),
+      F('bounce', 'Bounce', 0.4, 0, 1), F('friction', 'Friction', 0.3, 0, 1), B('kill', 'Kill On Hit', false),
+      S('display', 'Display', ['Solid', 'Wire', 'Hidden'], 'Solid', { socket: false }),
+      C('color', 'Color', '#77716b', { when: { key: 'display', in: ['Solid', 'Wire'] } }),
+    ] },
   { type: 'size', title: 'Size Over Life', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
     params: [F('start', 'Start ×', 1, 0, 10), F('end', 'End ×', 0.3, 0, 10), F('curve', 'Curve', 1, 0.1, 5)] },
   {

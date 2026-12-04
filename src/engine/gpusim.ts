@@ -3,13 +3,16 @@ import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { SHAPES } from './defs';
 import type { Evaluator } from './evaluator';
 import { GpuEmitter, texSide } from './gpuemit';
+import { colliderOf } from './sim';
 import { perlin, perm } from './noise';
 import { GPU_MAX_PARTICLES, MAX_SUBSTEP, type LayerSpec } from './simcore';
 const MAXM = 8;
 
 const MOD_TYPE: Record<string, number> = {
-  force: 1, drag: 2, turbulence: 3, buoyancy: 4, vortex: 5, pointforce: 6, wind: 7, ground: 8,
+  force: 1, drag: 2, turbulence: 3, buoyancy: 4, vortex: 5, pointforce: 6, wind: 7, ground: 8, collider: 9,
 };
+/** collider uniform type = COLLIDER + (box ? 1 : 0) + (inside ? 2 : 0) + (kill ? 4 : 0) → 9…16 */
+const COLLIDER = 9;
 
 /** True if this renderer can run GPU particle layers (needs float colour attachments, WebGL2). */
 export function gpuSimSupported(renderer: THREE.WebGLRenderer): boolean {
@@ -81,6 +84,44 @@ layout(location = 1) out vec4 oVel;   // xyz velocity, w life (<0 = dead)
 layout(location = 2) out vec4 oAttr;  // size0, rotation, temperature, seed
 ${PERLIN_GLSL}
 const float TAU = 6.28318530718;
+// Collider response — mirror of collide() in sim.ts. a = (center, bounce), b = (half-extents | radius, friction factor)
+bool collide(int f, vec4 a, vec4 b, inout vec3 pos, inout vec3 vel) {
+  bool box = (f & 1) != 0, inside = (f & 2) != 0;
+  vec3 q = pos - a.xyz;
+  float bounce = a.w, fr = b.w;
+  if (!box) {
+    float r = b.x, l = length(q);
+    if (inside ? l <= r : l >= r) return false;
+    vec3 n = l > 1e-6 ? q / l : vec3(0.0, 1.0, 0.0);
+    pos = a.xyz + n * r;
+    if (inside) n = -n;
+    float vn = dot(vel, n);
+    vec3 t = vel - n * vn;
+    vel = n * (vn < 0.0 ? -vn * bounce : vn) + t * fr;
+    return true;
+  }
+  vec3 h = b.xyz, aq = abs(q), sg = vec3(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0, q.z < 0.0 ? -1.0 : 1.0);
+  if (!inside) {
+    if (aq.x >= h.x || aq.y >= h.y || aq.z >= h.z) return false;
+    vec3 e = h - aq;
+    int ax = 0; float best = e.x;
+    if (e.y < best) { best = e.y; ax = 1; }
+    if (e.z < best) { ax = 2; }
+    pos[ax] = a.xyz[ax] + sg[ax] * h[ax];
+    if (vel[ax] * sg[ax] < 0.0) vel[ax] *= -bounce;
+    for (int k = 0; k < 3; k++) if (k != ax) vel[k] *= fr;
+    return true;
+  }
+  bvec3 hit = greaterThan(aq, h);
+  if (!any(hit)) return false;
+  for (int k = 0; k < 3; k++) {
+    if (hit[k]) {
+      pos[k] = a.xyz[k] + sg[k] * h[k];
+      if (vel[k] * sg[k] > 0.0) vel[k] *= -bounce;
+    } else vel[k] *= fr;
+  }
+  return true;
+}
 uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 uint rngState;
 float rnd() { rngState = hash(rngState + 0x9e3779b9u); return float(rngState >> 8) * (1.0 / 16777216.0); }
@@ -181,6 +222,9 @@ void main() {
           vel.xz *= fr;
         }
       }
+    } else if (uModType[m] >= ${COLLIDER} && life > 0.0) {
+      int f = uModType[m] - ${COLLIDER};
+      if (collide(f, uModA[m], uModB[m], pos, vel) && (f & 4) != 0) life = -1.0;
     }
   }
   if (age >= life) life = -1.0;
@@ -339,6 +383,13 @@ export class GpuSim {
           break;
         }
         case 'ground': A[m].set(M('height'), M('bounce'), M('friction'), ev.param(id, 'kill') ? 1 : 0); break;
+        case 'collider': {
+          const c = colliderOf(ev, id, dt);
+          types[m] = COLLIDER + (c.box ? 1 : 0) + (c.inside ? 2 : 0) + (c.kill ? 4 : 0);
+          A[m].set(c.cx, c.cy, c.cz, c.bounce);
+          B[m].set(c.hx, c.hy, c.hz, c.fr);
+          break;
+        }
       }
       m++;
     }

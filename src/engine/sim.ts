@@ -5,6 +5,73 @@ export interface ChainItem { id: string; type: string }
 
 const TAU = Math.PI * 2;
 
+/** Collider node, resolved for one step. Sphere radius is `hx`; box half-extents are hx/hy/hz. */
+export interface Collider {
+  box: boolean; inside: boolean; kill: boolean;
+  cx: number; cy: number; cz: number; hx: number; hy: number; hz: number;
+  bounce: number;
+  /** tangential velocity factor after a hit: 1 − friction·min(1, 8·dt) (same as Ground) */
+  fr: number;
+}
+
+export function colliderOf(ev: Evaluator, id: string, dt: number): Collider {
+  const M = (k: string) => ev.num(id, k);
+  const box = ev.str(id, 'shape') === 'Box';
+  return {
+    box, inside: ev.str(id, 'mode') === 'Inside', kill: !!ev.param(id, 'kill'),
+    cx: M('px'), cy: M('py'), cz: M('pz'),
+    hx: box ? M('sx') / 2 : M('radius'), hy: box ? M('sy') / 2 : 0, hz: box ? M('sz') / 2 : 0,
+    bounce: M('bounce'), fr: 1 - M('friction') * Math.min(1, dt * 8),
+  };
+}
+
+/**
+ * Resolve particle `i` against a collider, in place (pos/vel are xyz-interleaved). Returns true on contact.
+ * Mirrored by `collide()` in the GPU solver (gpusim.ts) — keep the two in sync.
+ */
+const BOX_SCRATCH = new Float64Array(9);
+export function collide(pos: Float32Array, vel: Float32Array, i: number, c: Collider): boolean {
+  const o = i * 3;
+  const qx = pos[o] - c.cx, qy = pos[o + 1] - c.cy, qz = pos[o + 2] - c.cz;
+  if (!c.box) {
+    const r = c.hx, l = Math.hypot(qx, qy, qz);
+    if (c.inside ? l <= r : l >= r) return false;
+    let nx = 0, ny = 1, nz = 0;
+    if (l > 1e-6) { nx = qx / l; ny = qy / l; nz = qz / l; }
+    pos[o] = c.cx + nx * r; pos[o + 1] = c.cy + ny * r; pos[o + 2] = c.cz + nz * r;
+    if (c.inside) { nx = -nx; ny = -ny; nz = -nz; } // normal points to the allowed side
+    const vn = vel[o] * nx + vel[o + 1] * ny + vel[o + 2] * nz;
+    const tx = vel[o] - nx * vn, ty = vel[o + 1] - ny * vn, tz = vel[o + 2] - nz * vn;
+    const vn2 = vn < 0 ? -vn * c.bounce : vn;
+    vel[o] = nx * vn2 + tx * c.fr; vel[o + 1] = ny * vn2 + ty * c.fr; vel[o + 2] = nz * vn2 + tz * c.fr;
+    return true;
+  }
+  const S = BOX_SCRATCH, q = 0, h = 3, ctr = 6;
+  S[0] = qx; S[1] = qy; S[2] = qz; S[3] = c.hx; S[4] = c.hy; S[5] = c.hz; S[6] = c.cx; S[7] = c.cy; S[8] = c.cz;
+  if (!c.inside) {
+    if (Math.abs(qx) >= c.hx || Math.abs(qy) >= c.hy || Math.abs(qz) >= c.hz) return false;
+    // push out through the nearest face
+    let a = 0, best = S[h] - Math.abs(S[q]);
+    for (let k = 1; k < 3; k++) { const e = S[h + k] - Math.abs(S[q + k]); if (e < best) { best = e; a = k; } }
+    const sg = S[q + a] < 0 ? -1 : 1;
+    pos[o + a] = S[ctr + a] + sg * S[h + a];
+    if (vel[o + a] * sg < 0) vel[o + a] *= -c.bounce;
+    for (let k = 0; k < 3; k++) if (k !== a) vel[o + k] *= c.fr;
+    return true;
+  }
+  let hit = 0; // bitmask of axes that hit a wall
+  for (let k = 0; k < 3; k++) {
+    if (Math.abs(S[q + k]) <= S[h + k]) continue;
+    const sg = S[q + k] < 0 ? -1 : 1;
+    pos[o + k] = S[ctr + k] + sg * S[h + k];
+    if (vel[o + k] * sg > 0) vel[o + k] *= -c.bounce;
+    hit |= 1 << k;
+  }
+  if (!hit) return false;
+  for (let k = 0; k < 3; k++) if (!(hit & (1 << k))) vel[o + k] *= c.fr;
+  return true;
+}
+
 /** CPU particle solver. Chain = [emitter, ...modifiers] in graph order. */
 export class ParticleSystem {
   n = 0;
@@ -215,6 +282,7 @@ export class ParticleSystem {
     }
 
     // ---- post modifiers (collision, size) ----
+    let killed = false;
     for (let m = 1; m < chain.length; m++) {
       const id = chain[m].id;
       const M = (k: string) => ev.num(id, k);
@@ -223,11 +291,17 @@ export class ParticleSystem {
         const kill = !!ev.param(id, 'kill');
         for (let i = 0; i < this.n; i++) {
           if (pos[i * 3 + 1] < h) {
-            if (kill) { age[i] = lf[i] + 1; continue; }
+            if (kill) { age[i] = lf[i] + 1; killed = true; continue; }
             pos[i * 3 + 1] = h;
             if (vel[i * 3 + 1] < 0) vel[i * 3 + 1] *= -bounce;
             vel[i * 3] *= fr; vel[i * 3 + 2] *= fr;
           }
+        }
+      } else if (chain[m].type === 'collider') {
+        const c = colliderOf(ev, id, dt);
+        for (let i = 0; i < this.n; i++) {
+          if (age[i] >= lf[i]) continue; // already killed by an earlier collider this step
+          if (collide(pos, vel, i, c) && c.kill) { age[i] = lf[i] + 1; killed = true; }
         }
       } else if (chain[m].type === 'size') {
         const a = M('start'), b = M('end'), c = M('curve');
@@ -237,5 +311,7 @@ export class ParticleSystem {
         }
       }
     }
+    // killed on contact → gone this frame (like the GPU solver), not one frame later
+    if (killed) for (let i = 0; i < this.n; ) { if (age[i] >= lf[i]) this.remove(i); else i++; }
   }
 }

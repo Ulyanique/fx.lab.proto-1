@@ -345,6 +345,9 @@ export class Stage {
   private sunL: THREE.DirectionalLight;
   private pts: THREE.PointLight[] = [];
   private ground: THREE.Mesh;
+  /** visible Collider nodes (display ≠ Hidden), by node id */
+  private colliders = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>>();
+  private colliderGeo = { Sphere: new THREE.SphereGeometry(1, 48, 24), SphereWire: new THREE.SphereGeometry(1, 20, 10), Box: new THREE.BoxGeometry(1, 1, 1) };
   private groundMat: THREE.MeshStandardMaterial;
   private groundKind = '';
   private groundTex = new Map<string, THREE.CanvasTexture>();
@@ -683,9 +686,49 @@ export class Stage {
         this.groundMat.needsUpdate = true;
       }
     }
+    this.syncColliders();
     this.film.uniforms.uGrain.value = this.O('grain');
     this.film.uniforms.uVig.value = this.O('vignette');
     this.film.uniforms.uAb.value = this.O('aberration');
+  }
+
+  /** Show Collider nodes as scene geometry (params can be animated, so this runs every frame). */
+  private syncColliders() {
+    const ev = this.ev, seen = new Set<string>();
+    for (const n of ev.graph.nodes) {
+      if (n.type !== 'collider') continue;
+      const display = ev.str(n.id, 'display');
+      if (display === 'Hidden') continue;
+      seen.add(n.id);
+      let m = this.colliders.get(n.id);
+      if (!m) {
+        m = new THREE.Mesh(this.colliderGeo.Sphere, new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0 }));
+        m.renderOrder = 0;
+        this.colliders.set(n.id, m);
+        this.scene.add(m);
+      }
+      const box = ev.str(n.id, 'shape') === 'Box';
+      m.geometry = box ? this.colliderGeo.Box : display === 'Wire' ? this.colliderGeo.SphereWire : this.colliderGeo.Sphere;
+      m.position.set(ev.num(n.id, 'px'), ev.num(n.id, 'py'), ev.num(n.id, 'pz'));
+      if (box) m.scale.set(ev.num(n.id, 'sx'), ev.num(n.id, 'sy'), ev.num(n.id, 'sz'));
+      else m.scale.setScalar(ev.num(n.id, 'radius'));
+      const mat = m.material, wire = display === 'Wire';
+      // a container (Keep Inside) is drawn from the inside: back faces only, so the particles stay visible
+      const side = ev.str(n.id, 'mode') === 'Inside' && !wire ? THREE.BackSide : THREE.FrontSide;
+      if (mat.wireframe !== wire || mat.side !== side) { mat.wireframe = wire; mat.side = side; mat.needsUpdate = true; }
+      mat.color.set(ev.str(n.id, 'color'));
+      // wireframe is a guide, not a surface: self-lit so it reads in dark scenes
+      if (wire) mat.emissive.copy(mat.color).multiplyScalar(0.6); else mat.emissive.setRGB(0, 0, 0);
+      mat.opacity = wire ? 0.45 : 1;
+      mat.transparent = wire;
+      mat.depthWrite = !wire;
+    }
+    for (const [id, m] of this.colliders) {
+      if (seen.has(id)) continue;
+      this.scene.remove(m);
+      m.material.dispose();
+      this.colliders.delete(id);
+    }
   }
 
   /** Evaluate params at the current time and render one frame. */
@@ -849,6 +892,8 @@ export class Stage {
     this.sim.dispose();
     this.ro.disconnect();
     this.layers.forEach((l) => l.dispose());
+    this.colliders.forEach((m) => m.material.dispose());
+    Object.values(this.colliderGeo).forEach((g) => g.dispose());
     this.controls.dispose();
     this.composer.dispose();
     this.renderer.dispose();

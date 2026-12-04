@@ -290,6 +290,30 @@ const vortex = build('Plasma Vortex',
   { loop: 0, exposure: 1, bloom: 0.5, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.05, sun: 0.1, sunColor: '#6a8cff', bgColor: '#02030a', fog: 0.03, ground: 'Grid', vignette: 0.8, grain: 0.05, aberration: 0.4 },
 );
 
+const shower = build('Spark Shower',
+  [
+    { y: 0, items: [
+      ['se', 'emitter', { shape: 'Disc', size: 0.06, py: 3.3, rate: 520, life: 2.4, lifeVar: 0.3, speed: 1.1, speedVar: 0.5, spread: 22, psize: 0.022, psizeVar: 0.5, temp: 1, tempVar: 0.2, cooling: 0.7, max: 3500, seed: 5 }],
+      ['sf', 'force', { fx: 0, fy: -9.8, fz: 0 }],
+      ['sd', 'drag', { amount: 0.15 }],
+      ['sc', 'collider', { shape: 'Sphere', py: 0.95, radius: 0.7, bounce: 0.35, friction: 0.12, color: '#8c867f' }],
+      ['sg', 'ground', { height: 0, bounce: 0.3, friction: 0.5 }],
+      ['sr', 'render', sparkRender({ intensity: 5, stretch: 0.06, fadeOut: 0.4 })],
+    ] },
+    { y: 50, items: [
+      ['ge', 'emitter', { shape: 'Point', py: 3.3, rate: 24, life: 0.45, lifeVar: 0.3, speed: 0.05, psize: 0.55, psizeVar: 0.3, temp: 1, cooling: 0, max: 60 }],
+      ['gr', 'render', { type: 'Glow', ramp: rp([0, '#ff5a0a'], [1, '#ffb347']), rampSrc: 'Age', intensity: 0.5, hdr: 0.5, additive: 1, fadeIn: 0.2, fadeOut: 0.6, soft: 0, order: 5 }],
+    ] },
+  ],
+  [
+    { id: 'nf', type: 'noise', x: 0, y: 160, params: { freq: 9, amp: 0.35, offset: 1, octaves: 2 } },
+    { id: 'mf', type: 'math', x: 230, y: 160, params: { op: 'Mul', b: 90 } },
+    { id: 'L1', type: 'light', x: 460, y: 160, params: { px: 0, py: 2.6, pz: 0.3, color: '#ff8a3a' } },
+  ],
+  [['nf', 'mf', 'a'], ['mf', 'L1', 'intensity']],
+  { loop: 0, exposure: 1.05, bloom: 0.55, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.08, sun: 0.15, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
+);
+
 export const PRESETS: Record<string, Graph> = {
   Campfire: campfire,
   Explosion: explosion,
@@ -297,6 +321,7 @@ export const PRESETS: Record<string, Graph> = {
   'Grinder Sparks': grinder,
   'Dust Impact': dust,
   'Plasma Vortex': vortex,
+  'Spark Shower': shower,
 };
 
 export const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
