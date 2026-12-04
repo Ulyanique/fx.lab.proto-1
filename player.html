@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FXLAB Player — demo</title>
+    <style>
+      body { margin: 0; background: #0a0b0d; color: #cfcfcf; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+      main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 60px; }
+      h1 { font-size: 13px; letter-spacing: .3em; margin: 0 0 4px; color: #fff; }
+      p { color: #8a8a8a; margin: 0 0 20px; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+      figure { margin: 0; border: 1px solid #1e2126; border-radius: 4px; overflow: hidden; background: #05070b; }
+      figure fx-player { height: 240px; }
+      figcaption { padding: 6px 10px; font-size: 10px; letter-spacing: .14em; color: #8a8a8a; border-top: 1px solid #1e2126; }
+      pre { background: #111317; border: 1px solid #1e2126; border-radius: 4px; padding: 12px; overflow: auto; color: #b7c4d6; }
+      a { color: #ff9a45; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>FXLAB PLAYER</h1>
+      <p>Effects from <code>.fx.json</code> files without the editor. Drag to orbit, hover for controls. <a href="/">← Editor</a></p>
+      <div class="grid" id="grid"></div>
+      <h2 style="font-size:11px;letter-spacing:.2em;margin:28px 0 8px;color:#fff">EMBED</h2>
+<pre>&lt;script src="fxplayer.iife.js"&gt;&lt;/script&gt;
+
+&lt;fx-player src="campfire.fx.json" controls style="height:360px"&gt;&lt;/fx-player&gt;
+
+&lt;!-- or with the effect inlined --&gt;
+&lt;fx-player controls autorotate&gt;
+  &lt;script type="application/json"&gt;{ "version": 1, "nodes": [...], "links": [...] }&lt;/script&gt;
+&lt;/fx-player&gt;
+
+&lt;script&gt;
+  const el = document.querySelector('fx-player');
+  el.addEventListener('load', () =&gt; console.log('ready'));
+  el.player.pause();   // play() · restart() · snapshot() · load(urlOrJson)
+&lt;/script&gt;</pre>
+    </main>
+    <script type="module" src="/src/player/demo.ts"></script>
+  </body>
+</html>

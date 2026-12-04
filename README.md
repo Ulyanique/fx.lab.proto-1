@@ -10,6 +10,7 @@ Connect **Emitter → Modifiers → Render → Output** nodes, wire animated **V
 npm install
 npm run dev        # dev server at http://localhost:5173
 npm run build      # typecheck + single-file production build -> dist/index.html
+npm run build:player  # embeddable player only -> dist-player/fxplayer.iife.js (+ ES module)
 npm run preview    # serve the production build
 npm test           # unit tests (vitest)
 npm run typecheck  # tsc --noEmit
@@ -45,6 +46,40 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
 
+## Player (embedding effects)
+
+The player plays `.fx.json` effects on any page without the editor: no React and no UI, just the renderer, the simulation (worker and GPU) and a `<fx-player>` custom element. `npm run build:player` writes:
+
+- `dist-player/fxplayer.iife.js`: a `<script>` drop-in, ~660 KB, ~173 KB gzip, mostly three.js.
+- `dist-player/fxplayer.js`: an ES module for bundlers.
+
+```html
+<script src="fxplayer.iife.js"></script>
+
+<fx-player src="campfire.fx.json" controls style="height:360px"></fx-player>
+
+<!-- or with the effect inlined (an export from the editor pasted as is) -->
+<fx-player controls autorotate>
+  <script type="application/json">{ "version": 1, "nodes": [], "links": [] }</script>
+</fx-player>
+```
+
+| Attribute | |
+|---|---|
+| `src` | URL of a `.fx.json` (or the JSON itself). Changing it loads the new effect |
+| `controls` | PLAY/PAUSE · RESTART · FRAME overlay on hover |
+| `autoplay="false"` | start paused |
+| `autorotate` | slowly orbit the camera |
+| `interactive="false"` | disable mouse orbit/zoom |
+
+- **Events:** `load` (`detail.graph`) and `error` (`detail.error`). On error the message is also shown inside the player.
+- **JS API:** `el.player.play() / pause() / restart() / load(urlOrJson) / snapshot()`.
+- **Without the custom element:** `new FXPlayer.FxPlayer(div, opts).load(src)`.
+- Imported effects go through the same check-and-repair as the editor's import.
+- Players stop rendering while scrolled out of view.
+- The offline renderer (mediabunny) is left out of this build.
+- Demo with every preset, in dev: <http://localhost:5173/player.html>.
+
 ## Architecture
 
 ```
@@ -63,6 +98,7 @@ src/
     shaders.ts    particle + film-grain GLSL (attribute-fed and texture-fed vertex variants)
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
+  player/         embeddable player: FxPlayer + <fx-player> (lib build: vite.player.config.ts)
   ui/             node editor, viewport, param controls, layout
   store.ts        zustand store: graph, selection, undo/redo, library, persistence, clipboard
 ```

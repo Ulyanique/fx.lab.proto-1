@@ -26,8 +26,14 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npx vite build
+      - run: npx vite build --config vite.player.config.ts
       - uses: actions/upload-artifact@v4
         with:
           name: fxlab-build
           path: dist/index.html
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fxlab-player
+          path: dist-player/
           if-no-files-found: error

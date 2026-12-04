@@ -284,6 +284,14 @@ function groundTexture(kind: string): THREE.CanvasTexture {
   return tex;
 }
 
+export interface StageOptions {
+  /** orbit / zoom with the mouse (default true) */
+  interactive?: boolean;
+  /** cap for devicePixelRatio (default 2) */
+  maxPixelRatio?: number;
+  powerPreference?: WebGLPowerPreference;
+}
+
 export class Stage {
   renderer: THREE.WebGLRenderer;
   scene = new THREE.Scene();
@@ -324,10 +332,10 @@ export class Stage {
   onRecordingEnd?: () => void;
   private outDefaults = defaultParams('output');
 
-  constructor(private container: HTMLElement) {
+  constructor(private container: HTMLElement, opts: StageOptions = {}) {
     const w = container.clientWidth || 800, h = container.clientHeight || 600;
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: opts.powerPreference ?? 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, opts.maxPixelRatio ?? 2));
     this.renderer.setSize(w, h);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.gpuOk = gpuSimSupported(this.renderer);
@@ -343,6 +351,7 @@ export class Stage {
     this.controls.maxPolarAngle = Math.PI / 2 - 0.01;
     this.controls.minDistance = 0.5;
     this.controls.maxDistance = 80;
+    this.controls.enabled = opts.interactive ?? true;
     this.frameCamera();
 
     this.scene.background = new THREE.Color('#05070b');
@@ -406,6 +415,18 @@ export class Stage {
     this.controls.target.set(0, 1.4, 0);
     this.controls.update();
   }
+
+  /** Stop/resume the render loop entirely (e.g. an embedded player scrolled out of view). */
+  setActive(v: boolean) {
+    if (v === this.active || this.offline) return;
+    this.active = v;
+    cancelAnimationFrame(this.raf);
+    if (v) {
+      this.last = performance.now();
+      this.raf = requestAnimationFrame(this.loop);
+    }
+  }
+  private active = true;
 
   setAutoRotate(v: boolean) {
     this.controls.autoRotate = v;
@@ -709,7 +730,7 @@ export class Stage {
       this.resize();
       this.restart();
       this.last = performance.now();
-      this.raf = requestAnimationFrame(this.loop);
+      if (this.active) this.raf = requestAnimationFrame(this.loop);
     }
   }
 
