@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { assertGraphLike, defaultParams } from './engine/defs';
 import { PRESETS, clone } from './engine/presets';
 import type { Graph } from './engine/types';
-import { useStore } from './store';
+import { hasHistory, useStore } from './store';
 import { NodeEditor } from './ui/NodeEditor';
 import { Viewport } from './ui/Viewport';
 
@@ -86,14 +86,19 @@ export default function App() {
 
   const saved = Object.keys(library);
   const libKey = graph.name.trim() || 'Untitled';
-  const canUndo = useStore((s) => s.past.length > 0);
-  const canRedo = useStore((s) => s.future.length > 0);
+  const canUndo = useStore((s) => hasHistory(s.past, s.graph));
+  const canRedo = useStore((s) => hasHistory(s.future, s.graph));
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#070707] text-[#bdbdbd]">
       <header className="fx-top">
         <span className="fx-logo">FXLAB</span>
-        <input className="fx-name" value={graph.name} spellCheck={false} onChange={(e) => useStore.getState().rename(e.target.value)} />
+        <input
+          className="fx-name" value={graph.name} spellCheck={false}
+          onFocus={() => useStore.getState().snapshot()}
+          onChange={(e) => useStore.getState().rename(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') e.currentTarget.blur(); }}
+        />
         <select
           className="fx-presets"
           value=""

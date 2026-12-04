@@ -11,7 +11,8 @@ vi.hoisted(() => {
   };
 });
 import { PRESETS, clone } from '../engine/presets';
-import { extractFragment, useStore } from '../store';
+import { HISTORY_LIMIT, extractFragment, hasHistory, useStore } from '../store';
+import type { Graph } from '../engine/types';
 import { layoutNode } from '../ui/layout';
 
 const S = () => useStore.getState();
@@ -92,5 +93,66 @@ describe('store', () => {
     const moved = S().graph.nodes.find((x) => x.id === n.id)!;
     expect(moved).not.toBe(n);
     expect(layoutNode(moved).h).toBe(layoutNode(n).h);
+  });
+
+  it('no action mutates a graph in place (required for reference-based undo)', () => {
+    const deepFreeze = <T,>(o: T): T => {
+      if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); Object.values(o).forEach(deepFreeze); }
+      return o;
+    };
+    deepFreeze(S().graph);
+    const e = S().graph.nodes.find((n) => n.type === 'emitter')!;
+    const r = S().graph.nodes.find((n) => n.type === 'render')!;
+    expect(() => {
+      S().setParam(e.id, 'rate', 5);
+      S().setParam(r.id, 'ramp', [{ p: 0, c: '#000000' }, { p: 1, c: '#ffffff' }]);
+      S().moveNodes([e.id], 10, 10);
+      S().toggleCollapse(e.id);
+      S().rename('frozen');
+      const v = S().addNode('value', 0, 0);
+      S().connect(v, r.id, 'opacity');
+      S().duplicate([e.id, r.id]);
+      S().copy([e.id]); S().paste();
+      S().removeLink(S().graph.links[0].id);
+      S().removeNodes([v]);
+      S().undo(); S().undo(); S().redo();
+    }).not.toThrow();
+  });
+
+  it('history shares unchanged nodes and skips no-op snapshots', () => {
+    const g0 = S().graph;
+    S().snapshot(); S().snapshot(); // e.g. clicks that changed nothing
+    expect(S().past.filter((g) => g === g0)).toHaveLength(1);
+    const e = g0.nodes.find((n) => n.type === 'emitter')!;
+    S().snapshot();
+    S().setParam(e.id, 'rate', 7);
+    const g1 = S().graph;
+    expect(g1).not.toBe(g0);
+    const untouched = g0.nodes.find((n) => n.id !== e.id)!;
+    expect(g1.nodes.find((n) => n.id === untouched.id)).toBe(untouched); // structural sharing
+    S().undo();
+    expect(S().graph).toBe(g0);
+    expect(hasHistory(S().future, S().graph)).toBe(true);
+    S().redo();
+    expect(S().graph).toBe(g1);
+  });
+
+  it('undo after a no-op snapshot still reverts the last real change', () => {
+    const e = S().graph.nodes.find((n) => n.type === 'emitter')!;
+    S().snapshot();
+    S().setParam(e.id, 'rate', 11);
+    S().snapshot(); // click on a header without dragging
+    S().undo();
+    expect(S().graph.nodes.find((n) => n.id === e.id)!.params.rate).not.toBe(11);
+  });
+
+  it('caps history length', () => {
+    const e = S().graph.nodes.find((n) => n.type === 'emitter')!;
+    for (let i = 0; i < HISTORY_LIMIT + 50; i++) { S().snapshot(); S().setParam(e.id, 'rate', i); }
+    expect(S().past.length).toBeLessThanOrEqual(HISTORY_LIMIT);
+    let undos = 0;
+    let prev: Graph | null = null;
+    while (prev !== S().graph) { prev = S().graph; S().undo(); undos++; }
+    expect(undos - 1).toBe(S().future.length);
   });
 });

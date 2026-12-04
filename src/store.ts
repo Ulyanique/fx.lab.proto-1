@@ -52,6 +52,28 @@ const pruneSelection = (g: Graph, sel: string[]) => {
 
 const SINGLETON_TYPES = new Set(['output']);
 
+/**
+ * Undo history stores graph *references*. Every store update is immutable, so consecutive snapshots
+ * share all unchanged nodes/params (structural sharing) — no JSON round-trips, tiny memory per step.
+ */
+export const HISTORY_LIMIT = 200;
+const pushHistory = (stack: Graph[], g: Graph) => {
+  // drop no-op entries (e.g. a click that snapshotted but changed nothing)
+  let end = stack.length;
+  while (end > 0 && stack[end - 1] === g) end--;
+  const next = stack.slice(Math.max(0, end - (HISTORY_LIMIT - 1)), end);
+  next.push(g);
+  return next;
+};
+/** Pop the newest entry that actually differs from `cur`. */
+const popHistory = (stack: Graph[], cur: Graph): [Graph | undefined, Graph[]] => {
+  let end = stack.length;
+  while (end > 0 && stack[end - 1] === cur) end--;
+  return end > 0 ? [stack[end - 1], stack.slice(0, end - 1)] : [undefined, []];
+};
+/** True if undo/redo would change something. */
+export const hasHistory = (stack: Graph[], cur: Graph) => stack.some((g) => g !== cur);
+
 /** A detached piece of a graph: nodes plus the links between them. */
 export interface Fragment { nodes: GNode[]; links: GLink[] }
 
@@ -109,8 +131,10 @@ function upstreamReaches(g: Graph, start: string, target: string): boolean {
 interface Store {
   graph: Graph;
   selected: string[];
-  past: string[];
-  future: string[];
+  /** older graphs, newest last */
+  past: Graph[];
+  /** undone graphs, newest-undone last */
+  future: Graph[];
   playing: boolean;
   library: Record<string, Graph>;
   fitTick: number;
@@ -150,21 +174,21 @@ export const useStore = create<Store>((set, get) => ({
   fitTick: 1,
   restartTick: 0,
 
-  snapshot: () => set((s) => ({ past: [...s.past.slice(-60), JSON.stringify(s.graph)], future: [] })),
+  snapshot: () => set((s) => ({ past: pushHistory(s.past, s.graph), future: [] })),
   undo: () => {
     const s = get();
-    if (!s.past.length) return;
-    const prev: Graph = JSON.parse(s.past[s.past.length - 1]);
-    set({ graph: prev, selected: pruneSelection(prev, s.selected), past: s.past.slice(0, -1), future: [...s.future, JSON.stringify(s.graph)] });
+    const [prev, rest] = popHistory(s.past, s.graph);
+    if (!prev) { if (s.past.length) set({ past: [] }); return; }
+    set({ graph: prev, selected: pruneSelection(prev, s.selected), past: rest, future: pushHistory(s.future, s.graph) });
   },
   redo: () => {
     const s = get();
-    if (!s.future.length) return;
-    const nx: Graph = JSON.parse(s.future[s.future.length - 1]);
-    set({ graph: nx, selected: pruneSelection(nx, s.selected), future: s.future.slice(0, -1), past: [...s.past.slice(-60), JSON.stringify(s.graph)] });
+    const [nx, rest] = popHistory(s.future, s.graph);
+    if (!nx) { if (s.future.length) set({ future: [] }); return; }
+    set({ graph: nx, selected: pruneSelection(nx, s.selected), future: rest, past: pushHistory(s.past, s.graph) });
   },
   loadGraph: (g) => set((s) => ({
-    graph: normalizeGraph(g), selected: [], past: [...s.past.slice(-60), JSON.stringify(s.graph)], future: [],
+    graph: normalizeGraph(g), selected: [], past: pushHistory(s.past, s.graph), future: [],
     fitTick: s.fitTick + 1, restartTick: s.restartTick + 1,
   })),
   rename: (name) => set((s) => ({ graph: { ...s.graph, name } })),

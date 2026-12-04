@@ -31,6 +31,10 @@ button { font: inherit; cursor: pointer; }
 .fx-vbtns { position: absolute; right: 8px; top: 8px; display: flex; }
 .fx-vbtns button { background: rgba(0,0,0,.35); border: 0; color: #777; font-size: 9px; letter-spacing: .14em; padding: 5px 8px; }
 .fx-vbtns button:hover, .fx-vbtns button.on { color: #fff; }
+.fx-vbtns button.fx-rec { color: #b85a55; }
+.fx-vbtns button.fx-rec:hover { color: #ff6b62; }
+.fx-vbtns button.fx-rec.on { color: #fff; background: rgba(200,40,30,.75); font-variant-numeric: tabular-nums; animation: fx-pulse 1.2s ease-in-out infinite; }
+@keyframes fx-pulse { 50% { background: rgba(200,40,30,.45); } }
 
 /* ---------- node graph ---------- */
 .fx-graph { position: relative; flex: 1; min-width: 0; overflow: hidden; user-select: none; touch-action: none; background-color: #080808; background-image: radial-gradient(#202020 1px, transparent 1px); }
@@ -79,7 +83,7 @@ button { font: inherit; cursor: pointer; }
 .fx-mini { margin-left: auto; width: 16px; height: 16px; padding: 0; line-height: 1; background: none; border: 1px solid #2a2a2a; color: #888; }
 .fx-mini:hover:not(:disabled) { color: #fff; border-color: #666; }
 .fx-mini:disabled { opacity: .3; cursor: default; }
-.fx-hint { position: absolute; left: 12px; bottom: 9px; display: flex; gap: 16px; color: #3f3f3f; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; pointer-events: none; }
+.fx-hint { position: absolute; left: 12px; right: 12px; bottom: 9px; display: flex; gap: 16px; overflow: hidden; white-space: nowrap; color: #3f3f3f; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; pointer-events: none; }
 
 .fx-menu { position: absolute; z-index: 20; width: 190px; max-height: 72%; display: flex; flex-direction: column; background: #0d0d0d; box-shadow: 0 0 0 1px #333, 0 12px 32px rgba(0,0,0,.7); }
 .fx-menu input { padding: 7px 10px; background: #000; border: 0; border-bottom: 1px solid #222; outline: none; color: #fff; font: inherit; }

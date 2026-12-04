@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Stage, runtime } from '../engine/stage';
+import { Stage, pickVideoMime, runtime, type Recording } from '../engine/stage';
 import { useStore } from '../store';
 
 export function Viewport() {
@@ -11,6 +11,46 @@ export function Viewport() {
   const [stats, setStats] = useState({ fps: 0, total: 0, time: 0, simMs: 0, simMode: 'worker' });
   const [orbit, setOrbit] = useState(false);
   const [err, setErr] = useState('');
+  const [rec, setRec] = useState<Recording | null>(null);
+  const [recTime, setRecTime] = useState(0);
+  const [canRecord] = useState(() => !!pickVideoMime());
+
+  const save = (name: string, url: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+  };
+
+  const toggleRecord = () => {
+    const s = stage.current;
+    if (!s) return;
+    if (s.recording) { s.stopRecording(); return; }
+    let r: Recording;
+    try {
+      useStore.getState().setPlaying(true);
+      r = s.startRecording();
+    } catch (e) {
+      alert((e as Error).message);
+      return;
+    }
+    setRec(r);
+    const name = (useStore.getState().graph.name || 'fx').replace(/[\\/:*?"<>|]+/g, '_');
+    r.done
+      .then((blob) => {
+        const url = URL.createObjectURL(blob);
+        save(name + (r.mime.includes('mp4') ? '.mp4' : '.webm'), url);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      })
+      .catch((e) => alert('Recording failed: ' + (e as Error).message))
+      .finally(() => setRec(null));
+  };
+
+  useEffect(() => {
+    if (!rec) return;
+    const t = setInterval(() => setRecTime((performance.now() - rec.startedAt) / 1000), 100);
+    return () => { clearInterval(t); setRecTime(0); };
+  }, [rec]);
 
   useEffect(() => {
     let s: Stage;
@@ -51,14 +91,19 @@ export function Viewport() {
       <div className="fx-vbtns">
         <button onClick={() => stage.current?.frameCamera()}>FRAME</button>
         <button className={orbit ? 'on' : ''} onClick={() => setOrbit(!orbit)}>ORBIT</button>
+        {canRecord && (
+          <button
+            className={'fx-rec' + (rec ? ' on' : '')}
+            title={rec ? 'Stop recording' : 'Record video (one full loop if Output › Loop is set, otherwise until stopped)'}
+            onClick={toggleRecord}
+          >
+            {rec ? `■ ${recTime.toFixed(1)}s${rec.mode === 'loop' ? ' LOOP' : ''}` : '● REC'}
+          </button>
+        )}
         <button
           onClick={() => {
             const url = stage.current?.capture();
-            if (!url) return;
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = (graph.name || 'fx') + '.png';
-            a.click();
+            if (url) save((graph.name || 'fx') + '.png', url);
           }}
         >PNG</button>
       </div>

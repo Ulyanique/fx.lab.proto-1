@@ -36,6 +36,8 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Fit view | `F` or `Home` |
 | Play / pause | `Space` |
 | Save to library | `SAVE` or `Ctrl/⌘+S` (stored in `localStorage`) |
+| Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
+| Snapshot | `PNG` in the viewport |
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
 
@@ -56,8 +58,12 @@ src/
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
   ui/             node editor, viewport, param controls, layout
-  store.ts        zustand store: graph, selection, undo/redo, library, persistence
+  store.ts        zustand store: graph, selection, undo/redo, library, persistence, clipboard
 ```
+
+### Undo history
+
+Store updates are immutable, so the undo/redo stacks hold **references** to previous graph objects instead of serialized copies. Consecutive entries share every node and param that didn't change, so a step costs a few pointers, not a full JSON copy. History keeps 200 steps. Snapshots that didn't lead to a change (for example clicking a node without dragging it) are collapsed automatically. A test deep-freezes the graph and runs every store action to make sure nothing mutates it in place.
 
 ### Threading
 

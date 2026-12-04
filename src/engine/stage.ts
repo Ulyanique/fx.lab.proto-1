@@ -26,6 +26,29 @@ export const runtime = {
 
 type Freed = { id: string; sig: string; buf: Float32Array };
 
+/** Best container/codec the browser's MediaRecorder supports (WebM in Chromium/Firefox, MP4 in Safari). */
+export function pickVideoMime(): string | null {
+  if (typeof MediaRecorder === 'undefined') return null;
+  const cands = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4;codecs=avc1', 'video/mp4'];
+  return cands.find((m) => MediaRecorder.isTypeSupported(m)) ?? null;
+}
+
+export interface RecordOptions {
+  fps?: number;
+  /** bits per second */
+  bitrate?: number;
+  /** hard stop after this many seconds of wall time */
+  maxSeconds?: number;
+}
+
+export interface Recording {
+  /** 'loop' = restarted at t=0 and stops automatically after exactly one Output loop */
+  mode: 'loop' | 'manual';
+  mime: string;
+  startedAt: number;
+  done: Promise<Blob>;
+}
+
 function buildRamp(stops: RampStop[]): Uint16Array {
   const s = [...stops].sort((a, b) => a.p - b.p).map((x) => ({ p: x.p, c: new THREE.Color(x.c) }));
   if (!s.length) s.push({ p: 0, c: new THREE.Color(0xffffff) });
@@ -217,6 +240,9 @@ export class Stage {
   private ro: ResizeObserver;
   private fwd = new THREE.Vector3();
   private view: View = { cam: [0, 0, 0], fwd: [0, 0, -1] };
+  private rec: { r: MediaRecorder; info: Recording; stream: MediaStream; timer: number } | null = null;
+  /** called when a recording stops on its own (loop finished / time limit) */
+  onRecordingEnd?: () => void;
   private outDefaults = defaultParams('output');
 
   constructor(private container: HTMLElement) {
@@ -330,6 +356,49 @@ export class Stage {
     this.sim.restart();
     this.freed = [];
     for (const L of this.layers.values()) L.install(new Float32Array(L.cap * STRIDE), 0);
+  }
+
+  get recording(): Recording | null {
+    return this.rec?.info ?? null;
+  }
+
+  /**
+   * Record the viewport canvas to a video. If the Output has a loop length, the effect restarts and
+   * exactly one loop is captured; otherwise it records until `stopRecording()` (or `maxSeconds`).
+   */
+  startRecording(opts: RecordOptions = {}): Recording {
+    if (this.rec) return this.rec.info;
+    const mime = pickVideoMime();
+    const canvas = this.renderer.domElement;
+    if (!mime || typeof canvas.captureStream !== 'function') throw new Error('Video recording is not supported in this browser');
+    const fps = opts.fps ?? 60;
+    const stream = canvas.captureStream(fps);
+    const px = canvas.width * canvas.height;
+    const bitrate = opts.bitrate ?? Math.round(Math.min(40e6, Math.max(6e6, px * fps * 0.12)));
+    const r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bitrate });
+    const chunks: Blob[] = [];
+    r.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    const mode: Recording['mode'] = this.O('loop') > 0 ? 'loop' : 'manual';
+    const done = new Promise<Blob>((resolve, reject) => {
+      r.onstop = () => resolve(new Blob(chunks, { type: mime.split(';')[0] }));
+      r.onerror = (e) => reject((e as unknown as { error?: Error }).error ?? new Error('recording failed'));
+    });
+    if (mode === 'loop') this.restart();
+    r.start(250);
+    const timer = window.setTimeout(() => this.stopRecording(true), (opts.maxSeconds ?? 120) * 1000);
+    const info: Recording = { mode, mime, startedAt: performance.now(), done };
+    this.rec = { r, info, stream, timer };
+    return info;
+  }
+
+  stopRecording(auto = false) {
+    const rec = this.rec;
+    if (!rec) return;
+    this.rec = null;
+    clearTimeout(rec.timer);
+    if (rec.r.state !== 'inactive') rec.r.stop();
+    rec.stream.getTracks().forEach((t) => t.stop());
+    if (auto) this.onRecordingEnd?.();
   }
 
   capture(): string {
@@ -457,7 +526,11 @@ export class Stage {
     const f = this.sim.poll();
     if (f) this.applyFrame(f);
     const loop = this.O('loop');
-    if (loop > 0 && this.t >= loop) this.restart();
+    if (loop > 0 && this.t >= loop) {
+      // a loop-mode recording captures exactly one cycle
+      if (this.rec?.info.mode === 'loop') this.stopRecording(true);
+      this.restart();
+    }
 
     runtime.time = this.t;
     runtime.simMode = this.sim.mode;
@@ -490,6 +563,7 @@ export class Stage {
 
   dispose() {
     cancelAnimationFrame(this.raf);
+    this.stopRecording();
     this.sim.dispose();
     this.ro.disconnect();
     this.layers.forEach((l) => l.dispose());
