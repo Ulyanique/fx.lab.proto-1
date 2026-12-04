@@ -55,7 +55,9 @@ Any number param that has a socket (Rate, Speed, Strength, Size, Intensity…) c
 - Hover the param and click its **◆**, or press `K` in the timeline, to set a key at the playhead. A hollow ◆ means "animated, no key here", a filled ◆ means "key at this time". Click a filled ◆ to remove that key.
 - Once a param is animated, editing it on the node auto-keys it at the current time. The value shows in orange and follows the curve while playing.
 - The **TIMELINE** panel under the viewport lists every animated param, selected nodes first. Drag the ruler to scrub; the simulation is re-run from 0 up to that time, so what you see is exactly what playback, the offline render and the player will produce.
-- In the curve: double-click to add a key, drag keys (`Shift` = value only, `Alt` = no 10 ms snapping), `Delete` removes the selected key, `←`/`→` jump between keys, `Home` goes to the start. The selected key can be typed in exactly (T / V) and switched between *smooth* (monotone, no overshoot), *linear* and *step* interpolation.
+- In the curve: double-click to add a key; click, `Shift`-click or drag a box to select keys (`Ctrl/⌘+A` all, `Esc` none). Dragging moves all selected keys together (`Shift` = value only, `Alt` = no 10 ms snapping); they never cross unselected keys. `Delete` removes the selection, `←`/`→` jump between keys, `Home` goes to the start.
+- A single selected key can be typed in exactly (T / V). The interpolation from the selected key(s) to the next one is *smooth* (monotone, no overshoot), *linear*, *ease-in*, *ease-out*, *ease-in-out* (cubic) or *step*.
+- `Ctrl/⌘+C` / `X` / `V` copy, cut and paste keys (the whole curve if none are selected). Paste puts the first key at the playhead on the focused curve, so you can copy timing from one param to another, even in another tab. Values are clamped to the target param's range.
 - The timeline length is Output › Loop when it's set, otherwise it grows with the last key. Before the first key and after the last one the value holds.
 - A wire into the param's socket wins over its curve. Keys are saved with the effect (`anim` in `*.fx.json`) and work in the standalone HTML and the player.
 

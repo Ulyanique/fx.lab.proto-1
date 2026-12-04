@@ -2,8 +2,18 @@
  * Keyframe animation of float params. A node's `anim[param]` is a time-sorted key list; the curve is held
  * flat before the first and after the last key. `i` is the interpolation from this key to the next one.
  */
-export type Interp = 'smooth' | 'linear' | 'step';
-export const INTERPS: Interp[] = ['smooth', 'linear', 'step'];
+export type Interp = 'smooth' | 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'step';
+export const INTERPS: Interp[] = ['smooth', 'linear', 'ease-in', 'ease-out', 'ease-in-out', 'step'];
+
+/** Cubic easing of the segment parameter s ∈ [0, 1] (no overshoot). */
+export function ease(i: Interp, s: number): number {
+  switch (i) {
+    case 'ease-in': return s * s * s;
+    case 'ease-out': { const u = 1 - s; return 1 - u * u * u; }
+    case 'ease-in-out': return s < 0.5 ? 4 * s * s * s : 1 - Math.pow(2 - 2 * s, 3) / 2;
+    default: return s;
+  }
+}
 
 export interface Key { t: number; v: number; i?: Interp }
 
@@ -48,6 +58,7 @@ export function sampleCurve(keys: Key[], t: number): number {
   switch (a.i ?? 'smooth') {
     case 'step': return a.v;
     case 'linear': return a.v + (b.v - a.v) * s;
+    case 'ease-in': case 'ease-out': case 'ease-in-out': return a.v + (b.v - a.v) * ease(a.i!, s);
     default: {
       const m0 = tangent(keys, k) * h, m1 = tangent(keys, k + 1) * h;
       const s2 = s * s, s3 = s2 * s;
@@ -106,4 +117,52 @@ export function sanitizeKeys(raw: unknown, min?: number, max?: number): Key[] | 
     else dedup.push(k);
   }
   return dedup.length ? dedup.slice(0, MAX_KEYS) : null;
+}
+
+// ---------- multi-key editing ----------
+
+/**
+ * Allowed time shift for the selected keys moved together: they keep their order and don't cross (or land
+ * within 10 ms of) an unselected key, and stay within [0, MAX_KEY_TIME].
+ */
+export function shiftRange(keys: Key[], sel: ReadonlySet<number>, gap = 0.01): [number, number] {
+  let lo = -Infinity, hi = Infinity;
+  for (let i = 0; i < keys.length; i++) {
+    if (!sel.has(i)) continue;
+    const t = keys[i].t;
+    lo = Math.max(lo, -t);
+    hi = Math.min(hi, MAX_KEY_TIME - t);
+    for (let j = i - 1; j >= 0; j--) if (!sel.has(j)) { lo = Math.max(lo, keys[j].t + gap - t); break; }
+    for (let j = i + 1; j < keys.length; j++) if (!sel.has(j)) { hi = Math.min(hi, keys[j].t - gap - t); break; }
+  }
+  if (lo > hi) return [0, 0];
+  return [lo, hi];
+}
+
+/** Selected keys shifted by dt (clamped to `shiftRange`) and dv (each value through `clampV`). Order is preserved. */
+export function moveKeys(keys: Key[], sel: ReadonlySet<number>, dt: number, dv: number, clampV: (v: number) => number = (v) => v): Key[] {
+  const [lo, hi] = shiftRange(keys, sel);
+  const d = Math.max(lo, Math.min(hi, dt));
+  return keys.map((k, i) => (sel.has(i) ? { ...k, t: k.t + d, v: clampV(k.v + dv) } : k));
+}
+
+/** Copied keys: times relative to the first one. */
+export interface KeyClip { keys: Key[] }
+
+export function copyKeys(keys: Key[], sel: ReadonlySet<number>): KeyClip | null {
+  const picked = keys.filter((_, i) => sel.has(i));
+  if (!picked.length) return null;
+  const t0 = picked[0].t;
+  return { keys: picked.map((k) => ({ ...k, t: k.t - t0 })) };
+}
+
+/** Paste a clip with its first key at time `at`; pasted keys replace existing ones at the same times. */
+export function pasteKeys(keys: Key[] | undefined, clip: KeyClip, at: number, clampV: (v: number) => number = (v) => v): { keys: Key[]; pasted: number[] } {
+  const add = clip.keys
+    .map((k) => ({ ...k, t: k.t + at, v: clampV(k.v) }))
+    .filter((k) => k.t >= 0 && k.t <= MAX_KEY_TIME);
+  const rest = (keys ?? []).filter((k) => !add.some((a) => Math.abs(a.t - k.t) <= KEY_EPS));
+  const list = [...rest, ...add].sort((a, b) => a.t - b.t).slice(0, MAX_KEYS);
+  const pasted = list.map((k, i) => (add.includes(k) ? i : -1)).filter((i) => i >= 0);
+  return { keys: list, pasted };
 }

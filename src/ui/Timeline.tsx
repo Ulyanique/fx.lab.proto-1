@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { INTERPS, MAX_KEY_TIME, sampleCurve, type Interp, type Key } from '../engine/anim';
+import { INTERPS, MAX_KEY_TIME, copyKeys, moveKeys, pasteKeys, sampleCurve, type Interp, type Key, type KeyClip } from '../engine/anim';
 import { DEFS } from '../engine/defs';
 import { runtime } from '../engine/stage';
 import type { GNode, ParamDef } from '../engine/types';
@@ -15,6 +15,18 @@ const LS_OPEN = 'fxlab.timeline';
 const liveKeys = (id: string, key: string) => useStore.getState().graph.nodes.find((n) => n.id === id)?.anim?.[key];
 const decimals = (step = 0.01) => Math.min(4, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
 const fmtT = (t: number) => t.toFixed(2);
+
+// key clipboard: in memory, mirrored to localStorage so it works across tabs (like the node clipboard)
+const LS_CLIP = 'fxlab.keyclip';
+function readClip(): KeyClip | null {
+  try {
+    const c = JSON.parse(localStorage.getItem(LS_CLIP) || 'null');
+    return c && Array.isArray(c.keys) && c.keys.length ? c : null;
+  } catch { return null; }
+}
+function writeClip(c: KeyClip) {
+  try { localStorage.setItem(LS_CLIP, JSON.stringify(c)); } catch { /* quota: ignore */ }
+}
 
 /** Value range shown for a curve: the keys' span plus padding (keys never overshoot with monotone tangents). */
 function rangeOf(keys: Key[], p: ParamDef): [number, number] {
@@ -54,9 +66,18 @@ export function Timeline() {
   const lastKey = rows.reduce((m, r) => Math.max(m, r.keys[r.keys.length - 1].t), 0);
   const dur = loop > 0 ? loop : Math.max(5, Math.ceil(lastKey + 1));
 
-  const [sel, setSel] = useState(-1);
-  useEffect(() => setSel(-1), [activeId]);
-  const selKey = active && sel >= 0 ? active.keys[sel] : undefined;
+  // selected key indices on the active curve (sorted)
+  const [selRaw, setSelRaw] = useState<number[]>([]);
+  useEffect(() => setSelRaw([]), [activeId]);
+  const nKeys = active?.keys.length ?? 0;
+  const sel = selRaw.filter((i) => i < nKeys); // undo may have removed keys
+  const selSet = new Set(sel);
+  const setSel = (list: number[]) => setSelRaw([...new Set(list)].sort((a, b) => a - b));
+  const selKey = active && sel.length === 1 ? active.keys[sel[0]] : undefined;
+  const selInterp = active && sel.length ? (() => {
+    const set = new Set(sel.map((i) => active.keys[i].i ?? 'smooth'));
+    return set.size === 1 ? [...set][0] : '';
+  })() : '';
 
   // ----- geometry -----
   const box = useRef<HTMLDivElement>(null);
@@ -70,7 +91,8 @@ export function Timeline() {
     return () => ro.disconnect();
   }, [open]);
   const { w, h } = size;
-  const drag = useRef<{ i: number; x0: number; y0: number; moved: boolean; range: [number, number] } | null>(null);
+  const drag = useRef<{ i: number; x0: number; y0: number; moved: boolean; range: [number, number]; orig: Key[]; sel: Set<number> } | null>(null);
+  const [box2, setBox2] = useState<{ x0: number; y0: number; x1: number; y1: number; base: number[] } | null>(null);
   const range = drag.current?.range ?? (active ? rangeOf(active.keys, active.p) : [0, 1] as [number, number]);
   const X = (t: number) => PX + (t / dur) * (w - 2 * PX);
   const T = (x: number) => ((x - PX) / Math.max(1, w - 2 * PX)) * dur;
@@ -116,14 +138,39 @@ export function Timeline() {
   };
   const toggleActive = () => { if (active) toggleKey(active.node.id, active.p.key, runtime.time); };
 
+  const deleteSelected = () => {
+    if (!active || !sel.length) return;
+    snapshot();
+    const keys = liveKeys(active.node.id, active.p.key) ?? [];
+    setAnim(active.node.id, active.p.key, keys.filter((_, j) => !selSet.has(j)));
+    setSel([]);
+  };
+  /** Copy the selected keys (or the whole curve when none are selected). */
+  const copySelected = () => {
+    if (!active) return false;
+    const clip = copyKeys(active.keys, sel.length ? selSet : new Set(active.keys.map((_, i) => i)));
+    if (clip) writeClip(clip);
+    return !!clip;
+  };
+  /** Paste the key clipboard onto the active curve, first key at the playhead. */
+  const paste = () => {
+    const clip = readClip();
+    if (!active || !clip) return;
+    snapshot();
+    const r = pasteKeys(liveKeys(active.node.id, active.p.key), clip, snapTime(runtime.time), (v) => clampV(active.p, v));
+    setAnim(active.node.id, active.p.key, r.keys);
+    setSel(r.pasted);
+  };
+
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if ((e.key === 'Delete' || e.key === 'Backspace') && active && sel >= 0) {
-      e.preventDefault();
-      snapshot();
-      const keys = liveKeys(active.node.id, active.p.key) ?? [];
-      setAnim(active.node.id, active.p.key, keys.filter((_, j) => j !== sel));
-      setSel(-1);
-    } else if (e.key.toLowerCase() === 'k') { e.preventDefault(); toggleActive(); }
+    const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+    if ((e.key === 'Delete' || e.key === 'Backspace') && sel.length) { e.preventDefault(); deleteSelected(); }
+    else if (mod && k === 'c') { e.preventDefault(); copySelected(); }
+    else if (mod && k === 'x') { e.preventDefault(); if (copySelected()) deleteSelected(); }
+    else if (mod && k === 'v') { e.preventDefault(); paste(); }
+    else if (mod && k === 'a') { e.preventDefault(); if (active) setSel(active.keys.map((_, i) => i)); }
+    else if (e.key === 'Escape') setSel([]);
+    else if (!mod && k === 'k') { e.preventDefault(); toggleActive(); }
     else if (e.key === 'ArrowLeft') { e.preventDefault(); jump(-1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); jump(1); }
     else if (e.key === 'Home') { e.preventDefault(); seek(0); }
@@ -143,33 +190,52 @@ export function Timeline() {
       scrub(T(x));
       return;
     }
-    setSel(-1);
+    // empty curve area: box-select (Shift adds to the selection); a plain click clears it
+    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    setBox2({ x0: x, y0: y, x1: x, y1: y, base: e.shiftKey ? sel : [] });
   };
   const onKeyPointerDown = (e: React.PointerEvent, i: number) => {
     e.stopPropagation();
     box.current?.focus();
-    setSel(i);
+    let next = sel;
+    if (e.shiftKey) next = selSet.has(i) ? sel.filter((j) => j !== i) : [...sel, i];
+    else if (!selSet.has(i)) next = [i];
+    setSel(next);
+    if (!next.includes(i) || !active) return; // shift-click deselected it: nothing to drag
     const { x, y } = local(e);
-    drag.current = { i, x0: x, y0: y, moved: false, range: active ? rangeOf(active.keys, active.p) : [0, 1] };
+    drag.current = { i, x0: x, y0: y, moved: false, range: rangeOf(active.keys, active.p), orig: active.keys, sel: new Set(next) };
     box.current!.setPointerCapture(e.pointerId);
   };
   const onMove = (e: React.PointerEvent) => {
     const { x, y } = local(e);
     if (scrubbing.current) { scrub(T(x)); return; }
+    if (box2) {
+      const b = { ...box2, x1: x, y1: y };
+      setBox2(b);
+      if (active) {
+        const xa = Math.min(b.x0, x), xb = Math.max(b.x0, x), ya = Math.min(b.y0, y), yb = Math.max(b.y0, y);
+        const hit = active.keys.map((k, i) => (X(k.t) >= xa && X(k.t) <= xb && Y(k.v) >= ya && Y(k.v) <= yb ? i : -1)).filter((i) => i >= 0);
+        setSel([...b.base, ...hit]);
+      }
+      return;
+    }
     const d = drag.current;
     if (!d || !active) return;
     if (!d.moved && Math.hypot(x - d.x0, y - d.y0) < 3) return;
     if (!d.moved) { d.moved = true; snapshot(); }
-    const keys = liveKeys(active.node.id, active.p.key);
-    if (!keys) return;
-    const i = d.i;
-    const lo = i > 0 ? keys[i - 1].t + 0.01 : 0;
-    const hi = i < keys.length - 1 ? keys[i + 1].t - 0.01 : MAX_KEY_TIME;
-    const t = e.shiftKey ? keys[i].t : Math.max(lo, Math.min(hi, e.altKey ? T(x) : snapTime(T(x))));
-    editKey(i, { t, v: clampV(active.p, V(y)) });
+    // the grabbed key snaps (10 ms grid, ⌥ off); the others follow by the same offset. ⇧ = value only
+    const g = d.orig[d.i];
+    const tg = e.altKey ? g.t + T(x) - T(d.x0) : snapTime(g.t + T(x) - T(d.x0));
+    const dt = e.shiftKey ? 0 : tg - g.t;
+    const dv = V(y) - V(d.y0);
+    setAnim(active.node.id, active.p.key, moveKeys(d.orig, d.sel, dt, dv, (v) => clampV(active.p, v)));
   };
   const onUp = () => {
     scrubbing.current = false;
+    if (box2) {
+      if (Math.hypot(box2.x1 - box2.x0, box2.y1 - box2.y0) < 3 && !box2.base.length) setSel([]);
+      setBox2(null);
+    }
     if (drag.current) { drag.current = null; setSize((s) => ({ ...s })); } // re-fit the value range
   };
   const onDouble = (e: React.MouseEvent) => {
@@ -182,7 +248,7 @@ export function Timeline() {
     const v = clampV(active.p, V(y));
     const list = [...keys.filter((k) => Math.abs(k.t - t) > 1e-3), { t, v }].sort((a, b) => a.t - b.t);
     setAnim(active.node.id, active.p.key, list);
-    setSel(list.findIndex((k) => k.t === t));
+    setSel([list.findIndex((k) => k.t === t)]);
   };
 
   // ----- drawing -----
@@ -212,31 +278,40 @@ export function Timeline() {
         <button title="Add / remove a key on the focused curve at the playhead (K)" disabled={!active} onClick={toggleActive}>◆</button>
         <button title="Next key (→)" onClick={() => jump(1)}>◆▶</button>
         {active && <span className="fx-tl-name">{DEFS[active.node.type].title} · {active.p.label}</span>}
-        {selKey && active && (
+        {active && sel.length > 0 && (
           <span className="fx-tl-key">
-            <label>T<input key={'t' + sel + selKey.t} defaultValue={fmtT(selKey.t)} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-              onBlur={(e) => {
-                const t = parseFloat(e.currentTarget.value.replace(',', '.'));
-                const keys = liveKeys(active.node.id, active.p.key) ?? [];
-                const lo = sel > 0 ? keys[sel - 1].t + 0.01 : 0, hi = sel < keys.length - 1 ? keys[sel + 1].t - 0.01 : MAX_KEY_TIME;
-                if (Number.isFinite(t)) { snapshot(); editKey(sel, { t: Math.max(lo, Math.min(hi, t)) }); }
-              }} /></label>
-            <label>V<input key={'v' + sel + selKey.v} defaultValue={selKey.v.toFixed(dec)} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-              onBlur={(e) => {
-                const v = parseFloat(e.currentTarget.value.replace(',', '.'));
-                if (Number.isFinite(v)) { snapshot(); editKey(sel, { v: clampV(active.p, v) }); }
-              }} /></label>
-            <select title="Interpolation to the next key" value={selKey.i ?? 'smooth'} onChange={(e) => {
-              snapshot();
+            {selKey ? (<>
+              <label>T<input key={'t' + sel[0] + selKey.t} defaultValue={fmtT(selKey.t)} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+                onBlur={(e) => {
+                  const t = parseFloat(e.currentTarget.value.replace(',', '.'));
+                  const i = sel[0], keys = liveKeys(active.node.id, active.p.key) ?? [];
+                  const lo = i > 0 ? keys[i - 1].t + 0.01 : 0, hi = i < keys.length - 1 ? keys[i + 1].t - 0.01 : MAX_KEY_TIME;
+                  if (Number.isFinite(t) && Math.abs(t - keys[i].t) > 1e-6) { snapshot(); editKey(i, { t: Math.max(lo, Math.min(hi, t)) }); }
+                }} /></label>
+              <label>V<input key={'v' + sel[0] + selKey.v} defaultValue={selKey.v.toFixed(dec)} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+                onBlur={(e) => {
+                  const v = parseFloat(e.currentTarget.value.replace(',', '.'));
+                  if (Number.isFinite(v) && clampV(active.p, v) !== selKey.v) { snapshot(); editKey(sel[0], { v: clampV(active.p, v) }); }
+                }} /></label>
+            </>) : <span className="fx-tl-count">{sel.length} keys</span>}
+            <select title="Interpolation from the selected key(s) to the next key" value={selInterp} onChange={(e) => {
               const i = e.target.value as Interp;
-              editKey(sel, { i: i === 'smooth' ? undefined : i });
+              const keys = liveKeys(active.node.id, active.p.key);
+              if (!keys) return;
+              snapshot();
+              setAnim(active.node.id, active.p.key, keys.map((k, j) => {
+                if (!selSet.has(j)) return k;
+                const { i: _old, ...rest } = k;
+                return i === 'smooth' ? rest : { ...rest, i };
+              }));
             }}>
+              {selInterp === '' && <option value="">mixed</option>}
               {INTERPS.map((i) => <option key={i} value={i}>{i}</option>)}
             </select>
           </span>
         )}
         <span className="flex-1" />
-        {open && !selKey && <span className="fx-tl-hint" title="Double-click: add a key · drag a key: move it (⇧ value only, ⌥ no snapping) · ⌫ delete · K key at playhead · ←/→ jump between keys · drag the ruler: scrub">dbl-click add · drag · ⌫ · K</span>}
+        {open && !sel.length && <span className="fx-tl-hint" title={'Double-click: add a key · drag keys: move them (⇧ value only, ⌥ no snapping)\nClick / ⇧-click / drag a box: select keys · Ctrl/⌘+A: all · Esc: none · ⌫: delete\nCtrl/⌘+C / X / V: copy / cut / paste keys at the playhead (onto any curve, any tab)\nK: key at playhead · ←/→: jump between keys · drag the ruler: scrub'}>dbl-click add · drag · ⌘C/⌘V · K</span>}
       </div>
       {open && (
         <div className="fx-tl-body">
@@ -274,7 +349,7 @@ export function Timeline() {
                   {active.keys.map((k, i) => (
                     <rect key={i} x={X(k.t) - 4} y={Y(k.v) - 4} width={8} height={8}
                       transform={`rotate(45 ${X(k.t)} ${Y(k.v)})`}
-                      className={'fx-tl-keypt' + (i === sel ? ' on' : '')}
+                      className={'fx-tl-keypt' + (selSet.has(i) ? ' on' : '')}
                       onPointerDown={(e) => onKeyPointerDown(e, i)} />
                   ))}
                 </>
@@ -282,6 +357,10 @@ export function Timeline() {
               {rows.filter((r) => r !== active).flatMap((r) => r.keys.map((k, i) => (
                 <rect key={r.node.id + r.p.key + i} x={X(k.t) - 2} y={RULER - 6} width={4} height={4} className="fx-tl-ghost" transform={`rotate(45 ${X(k.t)} ${RULER - 4})`} />
               )))}
+              {box2 && (
+                <rect className="fx-tl-box" x={Math.min(box2.x0, box2.x1)} y={Math.min(box2.y0, box2.y1)}
+                  width={Math.abs(box2.x1 - box2.x0)} height={Math.abs(box2.y1 - box2.y0)} />
+              )}
               <line ref={head} x1={PX} x2={PX} y1={0} y2={h} className="fx-tl-head-line" />
             </svg>
           </div>

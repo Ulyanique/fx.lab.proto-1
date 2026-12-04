@@ -115,3 +115,50 @@ describe('animated params in graphs', () => {
     expect(core.t).toBe(0);
   });
 });
+
+describe('easing and multi-key editing', () => {
+  it('ease-in / ease-out / ease-in-out hit the keys, stay monotone and bend the right way', async () => {
+    const { sampleCurve, ease } = await import('../engine/anim');
+    for (const i of ['ease-in', 'ease-out', 'ease-in-out'] as const) {
+      expect(ease(i, 0)).toBe(0);
+      expect(ease(i, 1)).toBeCloseTo(1);
+      let prev = -1;
+      for (let s = 0; s <= 1.0001; s += 0.05) { const v = ease(i, s); expect(v).toBeGreaterThanOrEqual(prev); prev = v; }
+    }
+    expect(ease('ease-in', 0.5)).toBeLessThan(0.5);
+    expect(ease('ease-out', 0.5)).toBeGreaterThan(0.5);
+    expect(ease('ease-in-out', 0.5)).toBeCloseTo(0.5);
+    const keys = [{ t: 0, v: 0, i: 'ease-in' as const }, { t: 2, v: 10 }];
+    expect(sampleCurve(keys, 1)).toBeCloseTo(1.25);
+    expect(sampleCurve(keys, 2)).toBe(10);
+  });
+
+  it('moveKeys shifts a selection without crossing unselected keys', async () => {
+    const { moveKeys, shiftRange } = await import('../engine/anim');
+    const keys = [{ t: 0, v: 0 }, { t: 1, v: 1 }, { t: 2, v: 2 }, { t: 4, v: 4 }];
+    const sel = new Set([1, 2]);
+    expect(shiftRange(keys, sel)).toEqual([expect.closeTo(-0.99, 6), expect.closeTo(1.99, 6)]);
+    const moved = moveKeys(keys, sel, 10, 0.5, (v) => Math.min(2.2, v));
+    expect(moved.map((k) => +k.t.toFixed(3))).toEqual([0, 2.99, 3.99, 4]);
+    expect(moved.map((k) => k.v)).toEqual([0, 1.5, 2.2, 4]);
+    expect(moved[0]).toBe(keys[0]); // untouched keys are shared
+    expect(moveKeys(keys, new Set([0]), -5, 0)[0].t).toBe(0); // never before 0
+  });
+
+  it('copy → paste re-times keys at the target and replaces overlapping ones', async () => {
+    const { copyKeys, pasteKeys } = await import('../engine/anim');
+    const src = [{ t: 1, v: 5 }, { t: 1.5, v: 7, i: 'step' as const }, { t: 3, v: 9 }];
+    const clip = copyKeys(src, new Set([0, 1]))!;
+    expect(clip.keys).toEqual([{ t: 0, v: 5 }, { t: 0.5, v: 7, i: 'step' }]);
+    const dst = [{ t: 0, v: 0 }, { t: 2.5, v: 1 }, { t: 4, v: 2 }];
+    const r = pasteKeys(dst, clip, 2, (v) => Math.min(6, v));
+    expect(r.keys).toEqual([{ t: 0, v: 0 }, { t: 2, v: 5 }, { t: 2.5, v: 6, i: 'step' }, { t: 4, v: 2 }]);
+    expect(r.pasted).toEqual([1, 2]);
+    expect(copyKeys(src, new Set())).toBeNull();
+    expect(pasteKeys(undefined, clip, 0).keys).toHaveLength(2);
+  });
+
+  it('imported files keep the new interpolations', () => {
+    expect(sanitizeKeys([{ t: 0, v: 1, i: 'ease-out' }, { t: 1, v: 2, i: 'bogus' }])).toEqual([{ t: 0, v: 1, i: 'ease-out' }, { t: 1, v: 2 }]);
+  });
+});

@@ -201,3 +201,6 @@ button { font: inherit; cursor: pointer; }
 .fx-pm-name { display: block; padding: 5px 7px 6px; color: #bdbdbd; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fx-pm-card:hover .fx-pm-name { color: #fff; }
 .fx-pm-empty { color: #4a4a4a; font-size: 10px; padding: 4px 0; }
+
+.fx-tl-box { fill: rgba(255, 138, 61, .08); stroke: #ff8a3d; stroke-width: 1; stroke-dasharray: 3 2; pointer-events: none; }
+.fx-tl-count { color: #ffb37a; padding: 0 6px; }
