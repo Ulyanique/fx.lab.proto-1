@@ -9,7 +9,18 @@ export const RAMP_H = 64;
 export interface Row { kind: 'port' | 'param'; y: number; h: number; p?: ParamDef }
 export interface Layout { h: number; rows: Row[]; sock: Record<string, { x: number; y: number }> }
 
+/**
+ * Layout depends only on the node object. Store updates are immutable, so nodes that didn't change
+ * keep their identity — caching by identity keeps Layout objects stable and lets memoized views skip renders.
+ */
+const cache = new WeakMap<GNode, Layout>();
 export function layoutNode(n: GNode): Layout {
+  let l = cache.get(n);
+  if (!l) { l = computeLayout(n); cache.set(n, l); }
+  return l;
+}
+
+function computeLayout(n: GNode): Layout {
   const def = DEFS[n.type];
   const rows: Row[] = [];
   const sock: Layout['sock'] = {};

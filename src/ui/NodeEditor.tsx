@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DEFS, DEF_LIST } from '../engine/defs';
 import { runtime } from '../engine/stage';
 import type { GNode, PortType, RampStop } from '../engine/types';
@@ -77,7 +77,7 @@ function Sock({ nodeId, port, dir, type, x, y, onDown, linked }: {
   );
 }
 
-function NodeView({ node, lay, selected, linkedPorts, outLinked, onHeadDown, onSockDown }: {
+const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outLinked, onHeadDown, onSockDown }: {
   node: GNode; lay: Layout; selected: boolean; linkedPorts: Set<string>; outLinked: boolean;
   onHeadDown: (e: React.PointerEvent, id: string) => void;
   onSockDown: (e: React.PointerEvent, id: string, port: string, dir: 'in' | 'out', type: PortType) => void;
@@ -130,7 +130,7 @@ function NodeView({ node, lay, selected, linkedPorts, outLinked, onHeadDown, onS
       )}
     </div>
   );
-}
+});
 
 function AddMenu({ x, y, onPick, onClose }: { x: number; y: number; onPick: (type: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('');
@@ -174,16 +174,26 @@ export function NodeEditor() {
   viewRef.current = view;
   const [conn, setConn] = useState<Conn | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; gx: number; gy: number } | null>(null);
+  /** box selection rectangle in graph coordinates */
+  const [box, setBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const mouse = useRef({ x: 0, y: 0 });
 
   const layouts = useMemo(() => new Map(graph.nodes.map((n) => [n.id, layoutNode(n)])), [graph.nodes]);
   const byId = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
 
-  const toGraph = (cx: number, cy: number) => {
+  const toGraph = useCallback((cx: number, cy: number) => {
     const r = wrap.current!.getBoundingClientRect();
     const v = viewRef.current;
     return { x: (cx - r.left - v.x) / v.k, y: (cy - r.top - v.y) / v.k };
-  };
+  }, []);
+
+  /** graph-space point under the mouse if it's over the editor, else the visible center */
+  const pastePoint = useCallback(() => {
+    const el = wrap.current!, r = el.getBoundingClientRect();
+    const { x, y } = mouse.current;
+    const inside = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    return toGraph(inside ? x : r.left + r.width / 2, inside ? y : r.top + r.height / 2);
+  }, [toGraph]);
 
   // fit to content
   useLayoutEffect(() => {
@@ -226,6 +236,12 @@ export function NodeEditor() {
       if (e.key === 'Delete' || e.key === 'Backspace') {
         s.removeNodes(s.selected); // store keeps the Output node
       } else if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); s.duplicate(s.selected); }
+      else if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); s.select(s.graph.nodes.map((n) => n.id)); }
+      else if (mod && e.key.toLowerCase() === 'c') { if (s.copy(s.selected)) e.preventDefault(); }
+      else if (mod && e.key.toLowerCase() === 'x') {
+        if (s.copy(s.selected)) { e.preventDefault(); s.removeNodes(s.selected); }
+      }
+      else if (mod && e.key.toLowerCase() === 'v') { e.preventDefault(); s.paste(pastePoint()); }
       else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? s.redo() : s.undo(); }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); s.redo(); }
       else if (e.key === 'Home' || (!mod && e.key.toLowerCase() === 'f')) s.fit();
@@ -237,12 +253,33 @@ export function NodeEditor() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [toGraph, pastePoint]);
 
   const onBgDown = (e: React.PointerEvent) => {
     if (e.button !== 0 && e.button !== 1) return;
     setMenu(null);
-    if (e.button === 0) useStore.getState().select([]);
+    const s = useStore.getState();
+    if (e.button === 0 && (e.shiftKey || e.ctrlKey || e.metaKey)) {
+      // box select: Shift/Ctrl/⌘ + drag. Shift adds to the current selection.
+      const base = e.shiftKey ? s.selected : [];
+      const p0 = toGraph(e.clientX, e.clientY);
+      setBox({ x0: p0.x, y0: p0.y, x1: p0.x, y1: p0.y });
+      const mv = (ev: PointerEvent) => {
+        const p = toGraph(ev.clientX, ev.clientY);
+        setBox({ x0: p0.x, y0: p0.y, x1: p.x, y1: p.y });
+        const xa = Math.min(p0.x, p.x), xb = Math.max(p0.x, p.x), ya = Math.min(p0.y, p.y), yb = Math.max(p0.y, p.y);
+        const g = useStore.getState().graph;
+        const hit = g.nodes
+          .filter((n) => n.x < xb && n.x + W > xa && n.y < yb && n.y + layoutNode(n).h > ya)
+          .map((n) => n.id);
+        useStore.getState().select([...new Set([...base, ...hit])]);
+      };
+      const up = () => { setBox(null); window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
+      window.addEventListener('pointermove', mv);
+      window.addEventListener('pointerup', up);
+      return;
+    }
+    if (e.button === 0) s.select([]);
     let lx = e.clientX, ly = e.clientY;
     const mv = (ev: PointerEvent) => {
       const dx = ev.clientX - lx, dy = ev.clientY - ly;
@@ -254,7 +291,7 @@ export function NodeEditor() {
     window.addEventListener('pointerup', up);
   };
 
-  const onHeadDown = (e: React.PointerEvent, id: string) => {
+  const onHeadDown = useCallback((e: React.PointerEvent, id: string) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     setMenu(null);
@@ -273,9 +310,9 @@ export function NodeEditor() {
     const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
     window.addEventListener('pointermove', mv);
     window.addEventListener('pointerup', up);
-  };
+  }, []);
 
-  const onSockDown = (e: React.PointerEvent, id: string, port: string, dir: 'in' | 'out', type: PortType) => {
+  const onSockDown = useCallback((e: React.PointerEvent, id: string, port: string, dir: 'in' | 'out', type: PortType) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
@@ -305,7 +342,7 @@ export function NodeEditor() {
     };
     window.addEventListener('pointermove', mv);
     window.addEventListener('pointerup', up);
-  };
+  }, []);
 
   const sockPos = (id: string, port: string, dir: 'in' | 'out') => {
     const n = byId.get(id), l = layouts.get(id);
@@ -330,7 +367,7 @@ export function NodeEditor() {
     return { m, out };
   }, [graph.links]);
 
-  const empty = new Set<string>();
+  const empty = useMemo(() => new Set<string>(), []);
   const r = wrap.current?.getBoundingClientRect();
 
   return (
@@ -369,6 +406,12 @@ export function NodeEditor() {
             return <path d={conn.dir === 'out' ? wire(fixedPos, g) : wire(g, fixedPos)} stroke={TYPE_COLOR[conn.type]} strokeWidth={1.5} fill="none" strokeDasharray="4 3" />;
           })()}
         </svg>
+        {box && (
+          <div
+            className="fx-box"
+            style={{ left: Math.min(box.x0, box.x1), top: Math.min(box.y0, box.y1), width: Math.abs(box.x1 - box.x0), height: Math.abs(box.y1 - box.y0) }}
+          />
+        )}
         {graph.nodes.map((n) => (
           <NodeView
             key={n.id}
@@ -383,7 +426,7 @@ export function NodeEditor() {
         ))}
       </div>
       <div className="fx-hint">
-        <span>RMB / ⇧A add</span><span>DBL-CLICK wire cut</span><span>⌫ delete</span><span>⌘D dup</span><span>F fit</span>
+        <span>RMB / ⇧A add</span><span>⇧/⌘-drag box select</span><span>DBL-CLICK wire cut</span><span>⌫ delete</span><span>⌘C/⌘V copy·paste</span><span>⌘D dup</span><span>F fit</span>
       </div>
       {menu && (
         <AddMenu

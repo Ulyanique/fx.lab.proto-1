@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import { DEFS, defaultParams, normalizeGraph } from './engine/defs';
 import { PRESETS, clone } from './engine/presets';
-import type { GNode, Graph, ParamValue } from './engine/types';
+import type { GLink, GNode, Graph, ParamValue } from './engine/types';
 
 const LS_GRAPH = 'fxlab.graph.v1';
 const LS_LIB = 'fxlab.library.v1';
+const LS_CLIP = 'fxlab.clipboard.v1';
 
 function loadInitial(): Graph {
   try {
@@ -51,6 +52,45 @@ const pruneSelection = (g: Graph, sel: string[]) => {
 
 const SINGLETON_TYPES = new Set(['output']);
 
+/** A detached piece of a graph: nodes plus the links between them. */
+export interface Fragment { nodes: GNode[]; links: GLink[] }
+
+/** Selected nodes (minus singletons like Output) and only the links internal to them. */
+export function extractFragment(g: Graph, ids: string[]): Fragment {
+  const want = new Set(ids);
+  const nodes = g.nodes.filter((n) => want.has(n.id) && !SINGLETON_TYPES.has(n.type));
+  const keep = new Set(nodes.map((n) => n.id));
+  return { nodes: clone(nodes), links: clone(g.links.filter((l) => keep.has(l.from) && keep.has(l.to))) };
+}
+
+/** Sanitize an untrusted fragment (e.g. from localStorage) through the same rules as graph import. */
+function sanitizeFragment(f: unknown): Fragment {
+  const g = normalizeGraph(f);
+  const nodes = g.nodes.filter((n) => !SINGLETON_TYPES.has(n.type));
+  const ids = new Set(nodes.map((n) => n.id));
+  return { nodes, links: g.links.filter((l) => ids.has(l.from) && ids.has(l.to)) };
+}
+
+/** Re-id a fragment, translate it and append it to the graph. */
+function insertFragment(g: Graph, f: Fragment, dx: number, dy: number): { graph: Graph; selected: string[] } {
+  const map = new Map<string, string>();
+  const nodes = f.nodes.map((n) => {
+    const id = uid();
+    map.set(n.id, id);
+    return { ...clone(n), id, x: n.x + dx, y: n.y + dy };
+  });
+  const links = f.links
+    .filter((l) => map.has(l.from) && map.has(l.to))
+    .map((l) => ({ ...l, id: uid(), from: map.get(l.from)!, to: map.get(l.to)! }));
+  return { graph: { ...g, nodes: [...g.nodes, ...nodes], links: [...g.links, ...links] }, selected: nodes.map((n) => n.id) };
+}
+
+/** In-memory clipboard (mirrored to localStorage so it survives reloads and works across tabs). */
+let clipboard: Fragment | null = null;
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => { if (e.key === LS_CLIP) clipboard = null; });
+}
+
 const uid = () => 'n' + Math.random().toString(36).slice(2, 8);
 
 function upstreamReaches(g: Graph, start: string, target: string): boolean {
@@ -83,6 +123,10 @@ interface Store {
   addNode: (type: string, x: number, y: number) => string;
   removeNodes: (ids: string[]) => void;
   duplicate: (ids: string[]) => void;
+  /** Copy selected nodes to the persistent clipboard; returns how many were copied. */
+  copy: (ids: string[]) => number;
+  /** Paste the clipboard; if `at` is given the fragment's top-left lands there. Returns pasted ids. */
+  paste: (at?: { x: number; y: number }) => string[];
   moveNodes: (ids: string[], dx: number, dy: number) => void;
   setParam: (id: string, key: string, v: ParamValue) => void;
   toggleCollapse: (id: string) => void;
@@ -150,26 +194,36 @@ export const useStore = create<Store>((set, get) => ({
     }));
   },
   duplicate: (ids) => {
-    const g = get().graph;
-    if (!g.nodes.some((n) => ids.includes(n.id) && !SINGLETON_TYPES.has(n.type))) return;
+    const frag = extractFragment(get().graph, ids);
+    if (!frag.nodes.length) return;
     get().snapshot();
-    set((s) => {
-      const map = new Map<string, string>();
-      const copies: GNode[] = [];
-      for (const n of s.graph.nodes) {
-        if (!ids.includes(n.id) || SINGLETON_TYPES.has(n.type)) continue;
-        const id = uid();
-        map.set(n.id, id);
-        copies.push({ ...clone(n), id, x: n.x + 30, y: n.y + 30 });
-      }
-      const links = s.graph.links
-        .filter((l) => map.has(l.from) && map.has(l.to))
-        .map((l) => ({ ...l, id: uid(), from: map.get(l.from)!, to: map.get(l.to)! }));
-      return {
-        graph: { ...s.graph, nodes: [...s.graph.nodes, ...copies], links: [...s.graph.links, ...links] },
-        selected: copies.map((c) => c.id),
-      };
-    });
+    set((s) => insertFragment(s.graph, frag, 30, 30));
+  },
+  copy: (ids) => {
+    const frag = extractFragment(get().graph, ids);
+    if (!frag.nodes.length) return 0;
+    clipboard = frag;
+    persist(LS_CLIP, frag);
+    return frag.nodes.length;
+  },
+  paste: (at) => {
+    let frag = clipboard;
+    if (!frag) {
+      try {
+        const raw = localStorage.getItem(LS_CLIP);
+        if (raw) frag = clipboard = sanitizeFragment(JSON.parse(raw));
+      } catch { /* ignore */ }
+    }
+    if (!frag || !frag.nodes.length) return [];
+    let dx = 30, dy = 30;
+    if (at) {
+      const x0 = Math.min(...frag.nodes.map((n) => n.x)), y0 = Math.min(...frag.nodes.map((n) => n.y));
+      dx = at.x - x0; dy = at.y - y0;
+    }
+    get().snapshot();
+    const r = insertFragment(get().graph, frag, dx, dy);
+    set(r);
+    return r.selected;
   },
   moveNodes: (ids, dx, dy) =>
     set((s) => ({

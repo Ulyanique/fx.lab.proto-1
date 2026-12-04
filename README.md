@@ -27,6 +27,10 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Edit number | Drag horizontally (`Shift` for fine control), or click to type a value |
 | Ramp | Double-click the bar to add a stop, drag stops, `×` to remove one |
 | Select / move | Click a node header; `Shift`-click to add to the selection |
+| Box select | `Shift`+drag on empty space (adds to the selection) or `Ctrl/⌘`+drag (replaces it) |
+| Select all | `Ctrl/⌘+A` |
+| Copy / cut / paste | `Ctrl/⌘+C` · `Ctrl/⌘+X` · `Ctrl/⌘+V` (pastes under the cursor; works across effects and tabs) |
+| Pan / zoom | Drag empty space (or middle mouse) · mouse wheel |
 | Delete / duplicate | `Delete`/`Backspace` · `Ctrl/⌘+D` |
 | Undo / redo | `Ctrl/⌘+Z` · `Ctrl/⌘+Shift+Z` or `Ctrl/⌘+Y` |
 | Fit view | `F` or `Home` |
@@ -50,6 +54,14 @@ src/
     presets.ts    built-in example effects
   ui/             node editor, viewport, param controls, layout
   store.ts        zustand store: graph, selection, undo/redo, library, persistence
+```
+
+## CI
+
+A GitHub Actions workflow that runs typecheck, tests and the production build is in [`ci/github-actions.yml`](ci/github-actions.yml). To enable it, move it to `.github/workflows/ci.yml`:
+
+```bash
+mkdir -p .github/workflows && git mv ci/github-actions.yml .github/workflows/ci.yml
 ```
 
 ## License

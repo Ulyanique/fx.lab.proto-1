@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { PRESETS, clone } from '../engine/presets';
-import { useStore } from '../store';
+import { extractFragment, useStore } from '../store';
+import { layoutNode } from '../ui/layout';
 
 const S = () => useStore.getState();
 const outputs = () => S().graph.nodes.filter((n) => n.type === 'output');
@@ -41,5 +42,38 @@ describe('store', () => {
     expect(S().selected).toEqual([]);
     S().redo();
     expect(S().graph.nodes.some((n) => n.id === id)).toBe(true);
+  });
+
+  it('copy / paste keeps internal links, drops Output, re-ids and places at the cursor', () => {
+    const all = S().graph.nodes.map((n) => n.id);
+    const nodeCount = S().graph.nodes.length, linkCount = S().graph.links.length;
+    const internal = extractFragment(S().graph, all).links.length;
+    expect(S().copy(all)).toBe(nodeCount - 1); // Output is not copied
+    const pasted = S().paste({ x: 1000, y: 2000 });
+    expect(pasted).toHaveLength(nodeCount - 1);
+    expect(S().selected).toEqual(pasted);
+    expect(outputs()).toHaveLength(1);
+    expect(S().graph.nodes).toHaveLength(nodeCount * 2 - 1);
+    expect(S().graph.links).toHaveLength(linkCount + internal);
+    const ids = S().graph.nodes.map((n) => n.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const p = S().graph.nodes.filter((n) => pasted.includes(n.id));
+    expect(Math.min(...p.map((n) => n.x))).toBe(1000);
+    expect(Math.min(...p.map((n) => n.y))).toBe(2000);
+    S().undo();
+    expect(S().graph.nodes).toHaveLength(nodeCount);
+  });
+
+  it('copying only the Output node is a no-op', () => {
+    expect(S().copy(outputs().map((n) => n.id))).toBe(0);
+  });
+
+  it('caches layouts by node identity', () => {
+    const n = S().graph.nodes[0];
+    expect(layoutNode(n)).toBe(layoutNode(n));
+    S().moveNodes([n.id], 5, 5);
+    const moved = S().graph.nodes.find((x) => x.id === n.id)!;
+    expect(moved).not.toBe(n);
+    expect(layoutNode(moved).h).toBe(layoutNode(n).h);
   });
 });
