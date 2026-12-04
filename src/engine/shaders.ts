@@ -54,13 +54,17 @@ export const PARTICLE_VERT_GPU = PARTICLE_VERT.replace(
   `uniform highp sampler2D tPos;
 uniform highp sampler2D tVel;
 uniform highp sampler2D tAttr;
+uniform highp sampler2D tOrder; // sorted (key, index) when uSortW > 0
 uniform int uTexW;
+uniform int uSortW;
 uniform vec4 uSOL; // size over life: enabled, start, end, curve
 `,
 ).replace(
   'void main() {\n',
   `void main() {
-  ivec2 tc = ivec2(gl_InstanceID % uTexW, gl_InstanceID / uTexW);
+  int idx = gl_InstanceID;
+  if (uSortW > 0) idx = int(texelFetch(tOrder, ivec2(gl_InstanceID % uSortW, gl_InstanceID / uSortW), 0).y);
+  ivec2 tc = ivec2(idx % uTexW, idx / uTexW);
   vec4 sP = texelFetch(tPos, tc, 0), sV = texelFetch(tVel, tc, 0), sA = texelFetch(tAttr, tc, 0);
   if (sV.w <= 0.0) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; }
   float a01 = clamp(sP.w / sV.w, 0.0, 1.0);

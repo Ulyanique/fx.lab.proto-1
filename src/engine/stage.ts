@@ -10,6 +10,7 @@ import { Evaluator } from './evaluator';
 import { getNoiseTile } from './noise';
 import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT } from './shaders';
 import { GpuSim, gpuSimSupported } from './gpusim';
+import { GpuSorter } from './gpusort';
 import { SimClient, type SimFrame } from './simclient';
 import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
 import { buildZip, type ZipEntry } from '../utils/zip';
@@ -113,6 +114,9 @@ type Shared = Record<string, THREE.IUniform>;
  */
 class Layer {
   gpu: GpuSim | null = null;
+  /** back-to-front ordering for non-additive GPU layers (created on demand) */
+  private sorter: GpuSorter | null = null;
+  private sorted = false;
   private sol = new THREE.Vector4();
   mesh: THREE.Mesh;
   geo: THREE.InstancedBufferGeometry;
@@ -153,7 +157,10 @@ class Layer {
 
     const f = (v: number) => ({ value: v });
     const gu: Shared = this.gpu
-      ? { tPos: { value: null }, tVel: { value: null }, tAttr: { value: null }, uTexW: { value: this.gpu.side }, uSOL: { value: this.sol } }
+      ? {
+          tPos: { value: null }, tVel: { value: null }, tAttr: { value: null }, tOrder: { value: null },
+          uTexW: { value: this.gpu.side }, uSortW: { value: 0 }, uSOL: { value: this.sol },
+        }
       : {};
     this.mat = new THREE.ShaderMaterial({
       vertexShader: this.gpu ? PARTICLE_VERT_GPU : PARTICLE_VERT,
@@ -205,6 +212,7 @@ class Layer {
       const [p, v, a] = this.gpu.textures;
       u.tPos.value = p; u.tVel.value = v; u.tAttr.value = a;
       this.gpu.sizeOverLife(ev, this.sol);
+      this.sorted = N('additive') < 0.99; // same rule as the CPU path
     }
     const ramp = ev.param(id, 'ramp') as RampStop[];
     const key = JSON.stringify(ramp);
@@ -242,6 +250,19 @@ class Layer {
     this.n = g.alive;
   }
 
+  /** Non-additive GPU layers: depth-sort on the GPU for the current camera (after stepGpu/updateParams). */
+  sortGpu(renderer: THREE.WebGLRenderer, cam: THREE.Vector3, fwd: THREE.Vector3) {
+    const g = this.gpu;
+    if (!g) return;
+    const u = this.mat.uniforms;
+    if (!this.sorted || this.n === 0) { u.uSortW.value = 0; return; }
+    this.sorter ??= new GpuSorter(g.cap, g.side);
+    const [p, v] = g.textures;
+    this.sorter.sort(renderer, p, v, cam, fwd);
+    u.tOrder.value = this.sorter.texture;
+    u.uSortW.value = this.sorter.side;
+  }
+
   reset() {
     if (this.gpu) { this.gpu.reset(); this.n = 0; }
     else this.install(new Float32Array(this.cap * STRIDE), 0);
@@ -252,6 +273,7 @@ class Layer {
     this.mat.dispose();
     this.rampTex.dispose();
     this.gpu?.dispose();
+    this.sorter?.dispose();
   }
 }
 
@@ -627,8 +649,10 @@ export class Stage {
     this.shared.uTime.value = this.t;
     this.applyScene();
     let total = 0;
+    this.camera.getWorldDirection(this.fwd);
     for (const L of this.layers.values()) {
       L.updateParams(ev);
+      L.sortGpu(this.renderer, this.camera.position, this.fwd);
       total += L.n;
     }
     runtime.total = total;

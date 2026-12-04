@@ -1,5 +1,6 @@
 // ---------- 3D improved Perlin noise (CPU) ----------
-const perm = new Uint8Array(512);
+/** Permutation table, shared with the GPU solver (uploaded as a 512×1 texture). */
+export const perm = new Uint8Array(512);
 (function init() {
   const p = new Uint8Array(256);
   for (let i = 0; i < 256; i++) p[i] = i;
