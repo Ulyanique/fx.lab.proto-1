@@ -27,8 +27,10 @@ const makeRuntime = () => ({
   simMode: 'worker' as 'worker' | 'main',
   /** float render targets available → emitters set to GPU run on the GPU */
   gpuSim: false,
-  /** live particles in GPU layers (approximate) */
+  /** live particles in GPU layers */
   gpuTotal: 0,
+  /** gpuTotal is an exact readback (false: estimate from emission bookkeeping) */
+  gpuExact: true,
 });
 /** Live stats of the editor's viewport stage (read by the UI). */
 export const runtime = makeRuntime();
@@ -244,11 +246,12 @@ class Layer {
   }
 
   /** GPU layers: advance the texture simulation to stage time `t` (resets when time goes backwards). */
-  stepGpu(t: number, ev: Evaluator) {
+  stepGpu(t: number, ev: Evaluator, count = true) {
     const g = this.gpu;
     if (!g) return;
     if (t < g.time - 1e-6) g.reset();
     g.advanceTo(t, ev);
+    if (count) g.updateCount();
     this.n = g.alive;
   }
 
@@ -332,6 +335,7 @@ export class Stage {
   private layers = new Map<string, Layer>();
   private sim: SimClient;
   private rt: ReturnType<typeof makeRuntime>;
+  private still: boolean;
   private freed: Freed[] = [];
   private lightIds: string[] = [];
   private outId: string | undefined;
@@ -364,6 +368,7 @@ export class Stage {
 
   constructor(private container: HTMLElement, opts: StageOptions = {}) {
     const w = container.clientWidth || 800, h = container.clientHeight || 600;
+    this.still = !!opts.still;
     this.rt = opts.still ? makeRuntime() : runtime;
     this.sim = new SimClient(!opts.still);
     if (opts.still) this.active = false;
@@ -735,9 +740,10 @@ export class Stage {
   private draw(filmTime: number) {
     const ev = this.ev;
     this.rt.time = this.t;
-    let gpuTotal = 0;
-    for (const L of this.layers.values()) if (L.gpu) { L.stepGpu(this.t, ev); gpuTotal += L.n; this.rt.counts.set(L.id, L.n); }
+    let gpuTotal = 0, gpuExact = true;
+    for (const L of this.layers.values()) if (L.gpu) { L.stepGpu(this.t, ev, !this.still); gpuTotal += L.n; gpuExact &&= L.gpu.exact; this.rt.counts.set(L.id, L.n); }
     this.rt.gpuTotal = gpuTotal;
+    this.rt.gpuExact = gpuExact;
     ev.frame(this.t);
     this.shared.uTime.value = this.t;
     this.applyScene();

@@ -234,6 +234,104 @@ void main() {
 }
 `;
 
+// Live-particle count: each pass sums 16×16 blocks (first pass: alive flags from vel.w = life > 0).
+const COUNT_FRAG = /* glsl */ `
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D tSrc;
+uniform int uSrcW, uFirst;
+out vec4 oSum;
+void main() {
+  ivec2 b = ivec2(gl_FragCoord.xy) * 16;
+  float s = 0.0;
+  for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+    ivec2 c = b + ivec2(x, y);
+    if (c.x >= uSrcW || c.y >= uSrcW) continue;
+    vec4 v = texelFetch(tSrc, c, 0);
+    s += uFirst == 1 ? (v.w > 0.0 ? 1.0 : 0.0) : v.x;
+  }
+  oSum = vec4(s, 0.0, 0.0, 1.0);
+}
+`;
+
+/** Minimum time between count readbacks (the count is for display; this keeps the GPU work negligible). */
+export const COUNT_INTERVAL_MS = 120;
+
+/**
+ * Exact live count of a GPU layer: a log₁₆ reduction to 1 texel, read back asynchronously (PBO + fence),
+ * so the pipeline never stalls. The value lags the simulation by a frame or two.
+ */
+class GpuCounter {
+  value: number | null = null;
+  private targets: THREE.WebGLRenderTarget[] = [];
+  private sizes: number[] = [];
+  private mat: THREE.RawShaderMaterial;
+  private quad: FullScreenQuad;
+  private pending = false;
+  private failed = false;
+  private epoch = 0;
+  private last = -Infinity;
+  private buf = new Float32Array(4);
+
+  constructor(private renderer: THREE.WebGLRenderer, private side: number) {
+    let n = side;
+    do {
+      n = Math.ceil(n / 16);
+      this.sizes.push(n);
+      this.targets.push(new THREE.WebGLRenderTarget(n, n, {
+        type: THREE.FloatType, format: THREE.RGBAFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+        depthBuffer: false, stencilBuffer: false, generateMipmaps: false,
+      }));
+    } while (n > 1);
+    this.mat = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3, vertexShader: SIM_VERT, fragmentShader: COUNT_FRAG,
+      uniforms: { tSrc: { value: null }, uSrcW: { value: side }, uFirst: { value: 1 } },
+      depthTest: false, depthWrite: false,
+    });
+    this.quad = new FullScreenQuad(this.mat);
+  }
+
+  /** Forget the current value (state was reset); a read in flight is discarded. */
+  invalidate() {
+    this.epoch++;
+    this.value = null;
+    this.last = -Infinity;
+  }
+
+  /** Start a readback of the alive count in `velTex` unless one is in flight or it's too soon. */
+  request(velTex: THREE.Texture) {
+    const now = performance.now();
+    if (this.pending || this.failed || now - this.last < COUNT_INTERVAL_MS) return;
+    if (typeof this.renderer.readRenderTargetPixelsAsync !== 'function') { this.failed = true; return; }
+    this.last = now;
+    const r = this.renderer, prev = r.getRenderTarget(), u = this.mat.uniforms;
+    let src = velTex, w = this.side;
+    for (let k = 0; k < this.targets.length; k++) {
+      u.tSrc.value = src; u.uSrcW.value = w; u.uFirst.value = k === 0 ? 1 : 0;
+      r.setRenderTarget(this.targets[k]);
+      this.quad.render(r);
+      src = this.targets[k].texture; w = this.sizes[k];
+    }
+    r.setRenderTarget(prev);
+    const epoch = this.epoch;
+    this.pending = true;
+    r.readRenderTargetPixelsAsync(this.targets[this.targets.length - 1], 0, 0, 1, 1, this.buf)
+      .then(() => { if (epoch === this.epoch) this.value = Math.round(this.buf[0]); })
+      .catch((e) => { this.failed = true; console.warn('[fxlab] GPU particle count unavailable, using an estimate', e); })
+      .finally(() => { this.pending = false; });
+  }
+
+  get exact(): boolean { return this.value !== null; }
+
+  dispose() {
+    this.epoch++;
+    this.targets.forEach((t) => t.dispose());
+    this.mat.dispose();
+    this.quad.dispose();
+  }
+}
+
 let permTex: THREE.DataTexture | null = null;
 function permTexture() {
   if (!permTex) {
@@ -254,6 +352,7 @@ export class GpuSim {
   private quad: FullScreenQuad;
   private mat: THREE.RawShaderMaterial;
   private emitter: GpuEmitter;
+  private counter: GpuCounter;
   private frame = 0;
   time = 0;
 
@@ -291,6 +390,7 @@ export class GpuSim {
       depthWrite: false,
     });
     this.quad = new FullScreenQuad(this.mat);
+    this.counter = new GpuCounter(renderer, this.side);
     this.reset();
   }
 
@@ -299,14 +399,26 @@ export class GpuSim {
     return this.rt[this.cur].textures;
   }
 
+  /** Live particles: exact (GPU readback, a frame or two behind) once available, else the emitter's estimate. */
   get alive(): number {
-    return this.emitter.alive();
+    return this.counter.value ?? this.emitter.alive();
+  }
+
+  /** Is `alive` an exact count? */
+  get exact(): boolean {
+    return this.counter.exact;
+  }
+
+  /** Kick off a (throttled, asynchronous) exact count of the current state. */
+  updateCount() {
+    this.counter.request(this.textures[1]);
   }
 
   reset() {
     this.frame = 0;
     this.time = 0;
     this.emitter.reset();
+    this.counter?.invalidate();
     const prev = this.renderer.getRenderTarget();
     const cc = new THREE.Color();
     this.renderer.getClearColor(cc);
@@ -411,6 +523,7 @@ export class GpuSim {
   }
 
   dispose() {
+    this.counter.dispose();
     this.rt.forEach((t) => t.dispose());
     this.mat.dispose();
     this.quad.dispose();

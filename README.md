@@ -137,8 +137,9 @@ The worker is inlined into the bundle (`?worker&inline`), so the single-file bui
 
 Emitters set to `GPU` skip the worker entirely. Their state lives in three `RGBA32F` textures: position + age, velocity + life, and size/rotation/temperature/seed. Each sub-step, a fragment shader reads last frame's textures and writes the next frame's, with multiple render targets so it takes one draw call. Particles sit in a ring buffer. The CPU only decides how many to spawn this step (same rules as the CPU solver: rate, burst, delay, duration), and the shader respawns that wrapping slot range with a per-slot hash RNG. All modifiers are supported: Force, Drag, Turbulence (curl of the same Perlin noise as the CPU solver), Buoyancy, Vortex, Point Force, Wind, Ground, Collider and Size Over Life. The particle vertex shader reads the textures via `gl_InstanceID`, so particle data never round-trips to the CPU.
 
+The live count (`GPU N` in the overlay, the badge on the node) is exact: a shader sums the alive flags in 16×16 blocks down to one texel, which is read back asynchronously (PBO + fence), so the pipeline never waits. It lags by a frame or two; until the first readback arrives (e.g. right after a seek) an estimate from the emission history is shown as `GPU ~N`.
+
 Differences from the CPU path:
-- The particle count in the overlay (`GPU ~N`) is an estimate from the emission history.
 - Particles are spawned with a different random sequence than on the CPU, so the effect looks the same but isn't identical particle for particle.
 
 Turbulence is the same improved-Perlin curl field as on the CPU: the shader uses the CPU's permutation table, and values match to float precision.
