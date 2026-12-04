@@ -38,12 +38,24 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Undo / redo | `Ctrl/⌘+Z` · `Ctrl/⌘+Shift+Z` or `Ctrl/⌘+Y` |
 | Fit view | `F` or `Home` |
 | Play / pause | `Space` |
+| Keyframe a param | Hover it and click **◆** (see *Timeline & keyframes* below) |
 | Save to library | `SAVE` or `Ctrl/⌘+S` (stored in `localStorage`) |
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
 | Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
 | Snapshot | `PNG` in the viewport |
 | Standalone HTML | `HTML` in the top bar: one `.html` file with the player and this effect inside (~670 KB). It opens straight from disk with no server, so you can send it to anyone |
 | GPU particles | Emitter › Simulation = `GPU`: the layer is simulated on the graphics card, up to ~1M particles (`GPU Count`). `Density ×` multiplies Rate and Burst, so an effect tuned on the CPU can be scaled up as is. The node shows `· GPU`. Where float render targets aren't available it shows `· GPU→CPU` and runs on the CPU instead |
+
+### Timeline & keyframes
+
+Any number param that has a socket (Rate, Speed, Strength, Size, Intensity…) can be animated over time:
+
+- Hover the param and click its **◆**, or press `K` in the timeline, to set a key at the playhead. A hollow ◆ means "animated, no key here", a filled ◆ means "key at this time". Click a filled ◆ to remove that key.
+- Once a param is animated, editing it on the node auto-keys it at the current time. The value shows in orange and follows the curve while playing.
+- The **TIMELINE** panel under the viewport lists every animated param, selected nodes first. Drag the ruler to scrub; the simulation is re-run from 0 up to that time, so what you see is exactly what playback, the offline render and the player will produce.
+- In the curve: double-click to add a key, drag keys (`Shift` = value only, `Alt` = no 10 ms snapping), `Delete` removes the selected key, `←`/`→` jump between keys, `Home` goes to the start. The selected key can be typed in exactly (T / V) and switched between *smooth* (monotone, no overshoot), *linear* and *step* interpolation.
+- The timeline length is Output › Loop when it's set, otherwise it grows with the last key. Before the first key and after the last one the value holds.
+- A wire into the param's socket wins over its curve. Keys are saved with the effect (`anim` in `*.fx.json`) and work in the standalone HTML and the player.
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
 
@@ -89,7 +101,8 @@ src/
   engine/
     types.ts      graph / node / param types
     defs.ts       node catalogue, default params, normalizeGraph (import sanitizer)
-    evaluator.ts  per-frame evaluation of Value nodes and param sockets
+    evaluator.ts  per-frame evaluation of Value nodes, param sockets and keyframe curves
+    anim.ts       keyframe curves: sampling (monotone Hermite / linear / step), key editing, sanitizing
     sim.ts        CPU particle solver (emission, forces, integration, collisions)
     simcore.ts    DOM-free simulation core: graph → layers → depth-sorted, packed GPU buffers
     sim.worker.ts Web Worker wrapper around SimCore
