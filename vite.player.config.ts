@@ -1,6 +1,6 @@
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, type LibraryFormats, type InlineConfig, type Plugin } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENCODE = path.resolve(__dirname, 'src/engine/encode.ts');
@@ -19,21 +19,29 @@ function stubEncoder(): Plugin {
   };
 }
 
-// Library build of the embeddable player → dist-player/fxplayer.{js,iife.js}
-export default defineConfig({
-  plugins: [stubEncoder()],
-  publicDir: false,
-  build: {
-    outDir: 'dist-player',
-    emptyOutDir: true,
-    lib: {
-      entry: path.resolve(__dirname, 'src/player/index.ts'),
-      name: 'FXPlayer',
-      formats: ['es', 'iife'],
-      fileName: (format) => (format === 'es' ? 'fxplayer.js' : 'fxplayer.iife.js'),
+/** Library build of the embeddable player → dist-player/fxplayer.{js,iife.js}. Also used by tools/fxplayer-bundle.ts. */
+export function playerConfig(formats: LibraryFormats[] = ['es', 'iife'], write = true): InlineConfig {
+  return {
+    configFile: false,
+    root: __dirname,
+    plugins: [stubEncoder()],
+    publicDir: false,
+    logLevel: write ? 'info' : 'warn',
+    build: {
+      outDir: 'dist-player',
+      emptyOutDir: write,
+      write,
+      lib: {
+        entry: path.resolve(__dirname, 'src/player/index.ts'),
+        name: 'FXPlayer',
+        formats,
+        fileName: (format) => (format === 'es' ? 'fxplayer.js' : 'fxplayer.iife.js'),
+      },
+      rollupOptions: { output: { inlineDynamicImports: true } },
+      target: 'es2020',
+      minify: 'esbuild',
     },
-    rollupOptions: { output: { inlineDynamicImports: true } },
-    target: 'es2020',
-    minify: 'esbuild',
-  },
-});
+  };
+}
+
+export default defineConfig(playerConfig());

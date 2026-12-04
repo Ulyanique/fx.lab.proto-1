@@ -3,12 +3,13 @@ import { assertGraphLike, defaultParams } from './engine/defs';
 import { PRESETS, clone } from './engine/presets';
 import type { Graph } from './engine/types';
 import { hasHistory, useStore } from './store';
+import { exportPlayerHtml } from './utils/htmlExport';
 import { NodeEditor } from './ui/NodeEditor';
 import { Viewport } from './ui/Viewport';
 
-function download(name: string, text: string) {
+function download(name: string, data: string | Blob) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.href = URL.createObjectURL(typeof data === 'string' ? new Blob([data], { type: 'application/json' }) : data);
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -124,6 +125,13 @@ export default function App() {
           <button onClick={() => { if (confirm(`Delete "${libKey}" from library?`)) useStore.getState().deleteFromLibrary(libKey); }}>DEL</button>
         )}
         <button onClick={() => download((graph.name || 'effect') + '.fx.json', JSON.stringify(graph, null, 1))}>EXPORT</button>
+        <button
+          title="Standalone HTML page: player + this effect in one file, opens from disk (see README › Player)"
+          onClick={async () => {
+            try { download((graph.name || 'effect') + '.html', await exportPlayerHtml(graph)); }
+            catch (err) { alert('HTML export failed: ' + (err as Error).message); }
+          }}
+        >HTML</button>
         <button onClick={() => file.current?.click()}>IMPORT</button>
         <button onClick={() => setJson(true)}>JSON</button>
         <input
