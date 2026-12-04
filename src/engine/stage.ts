@@ -65,7 +65,7 @@ const VIDEO_CODECS: Record<'webm' | 'mp4', ('vp9' | 'vp8' | 'av1' | 'avc' | 'hev
 export async function supportedFormats(width: number, height: number): Promise<Record<OfflineFormat, string | null>> {
   const res: Record<OfflineFormat, string | null> = { webm: null, mp4: null, png: 'png' };
   if (typeof VideoEncoder === 'undefined') return res;
-  const { getFirstEncodableVideoCodec } = await import('mediabunny');
+  const { getFirstEncodableVideoCodec } = await import('./encode');
   for (const f of ['webm', 'mp4'] as const) {
     try { res[f] = await getFirstEncodableVideoCodec(VIDEO_CODECS[f], { width, height }); } catch { res[f] = null; }
   }
@@ -579,8 +579,8 @@ export class Stage {
     const fps = Math.max(1, Math.min(120, Math.round(o.fps)));
     const total = Math.max(1, Math.round(o.duration * fps));
     const pngs: ZipEntry[] = [];
-    let output: import('mediabunny').Output | null = null;
-    let source: import('mediabunny').CanvasSource | null = null;
+    let output: import('./encode').Output | null = null;
+    let source: import('./encode').CanvasSource | null = null;
     let codec: string | undefined;
     const sim = new SimCore();
     try {
@@ -593,7 +593,7 @@ export class Stage {
       this.film.uniforms.uRes.value.set(w, h);
 
       if (o.format !== 'png') {
-        const mb = await import('mediabunny');
+        const mb = await import('./encode');
         codec = (await mb.getFirstEncodableVideoCodec(VIDEO_CODECS[o.format], { width: w, height: h })) ?? undefined;
         if (!codec) throw new Error(`This browser cannot encode ${o.format.toUpperCase()} at ${w}×${h}`);
         // explicit bitrate (bits per pixel per frame): mediabunny's Quality presets try quantizer mode first,
@@ -640,7 +640,7 @@ export class Stage {
 
       if (output) {
         await output.finalize();
-        const buf = (output.target as import('mediabunny').BufferTarget).buffer!;
+        const buf = (output.target as import('./encode').BufferTarget).buffer!;
         return { blob: new Blob([buf], { type: o.format === 'mp4' ? 'video/mp4' : 'video/webm' }), ext: o.format, frames: total, codec };
       }
       return { blob: new Blob([buildZip(pngs)], { type: 'application/zip' }), ext: 'zip', frames: total, codec: 'png' };
