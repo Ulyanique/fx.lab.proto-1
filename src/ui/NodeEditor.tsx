@@ -8,38 +8,44 @@ import { BoolField, ColorField, NumField, RampField, SelectField } from './contr
 import { CAT_COLOR, HEAD, TYPE_COLOR, W, graphBounds, layoutNode, nodesInFrames, type Layout } from './layout';
 import { FrameView } from './Frames';
 import { Minimap } from './Minimap';
+import { onFrame } from './ticker';
+import { MAX_LIGHTS, inactiveLights } from '../engine/simcore';
 
 interface Conn { id: string; port: string; dir: 'in' | 'out'; type: PortType; x: number; y: number }
 
+const SPARK_N = 160;
+
+/** Live sparkline of a Value node. All sparks share one rAF loop; the history is a ring buffer. */
 function Spark({ id }: { id: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [val, setVal] = useState(0);
   useEffect(() => {
-    const hist: number[] = [];
-    let raf = 0, n = 0;
-    const draw = () => {
-      raf = requestAnimationFrame(draw);
+    const hist = new Float32Array(SPARK_N);
+    let len = 0, head = 0, n = 0;
+    return onFrame(() => {
       const v = runtime.values.get(id) ?? 0;
-      hist.push(v);
-      if (hist.length > 160) hist.shift();
+      hist[head] = v;
+      head = (head + 1) % SPARK_N;
+      len = Math.min(SPARK_N, len + 1);
       if (++n % 8 === 0) setVal(v);
       const c = ref.current;
       if (!c) return;
+      let mn = Infinity, mx = -Infinity;
+      for (let i = 0; i < len; i++) { const h = hist[i]; if (h < mn) mn = h; if (h > mx) mx = h; }
+      if (mx - mn < 1e-6) { mn -= 1; mx += 1; }
       const ctx = c.getContext('2d')!;
       ctx.clearRect(0, 0, c.width, c.height);
-      let mn = Math.min(...hist), mx = Math.max(...hist);
-      if (mx - mn < 1e-6) { mn -= 1; mx += 1; }
       ctx.strokeStyle = '#6e9bff';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      hist.forEach((h, i) => {
-        const x = (i / 159) * c.width, y = c.height - 3 - ((h - mn) / (mx - mn)) * (c.height - 6);
-        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-      });
+      const start = (head - len + SPARK_N) % SPARK_N;
+      for (let k = 0; k < len; k++) {
+        const h = hist[(start + k) % SPARK_N];
+        const x = (k / (SPARK_N - 1)) * c.width, y = c.height - 3 - ((h - mn) / (mx - mn)) * (c.height - 6);
+        if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      }
       ctx.stroke();
-    };
-    draw();
-    return () => cancelAnimationFrame(raf);
+    });
   }, [id]);
   return (
     <div className="fx-spark">
@@ -84,8 +90,8 @@ function Sock({ nodeId, port, dir, type, x, y, onDown, linked }: {
   );
 }
 
-const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outLinked, onHeadDown, onSockDown }: {
-  node: GNode; lay: Layout; selected: boolean; linkedPorts: Set<string>; outLinked: boolean;
+const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outLinked, warn, onHeadDown, onSockDown }: {
+  node: GNode; lay: Layout; selected: boolean; linkedPorts: Set<string>; outLinked: boolean; warn?: string;
   onHeadDown: (e: React.PointerEvent, id: string) => void;
   onSockDown: (e: React.PointerEvent, id: string, port: string, dir: 'in' | 'out', type: PortType) => void;
 }) {
@@ -98,7 +104,7 @@ const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outL
         <i className="fx-cat" style={{ background: CAT_COLOR[def.cat] }} />
         <button className="fx-chev" onPointerDown={(e) => e.stopPropagation()} onClick={() => toggleCollapse(node.id)}>{node.collapsed ? '▸' : '▾'}</button>
         <span className="fx-title">{def.title}</span>
-        {sub && <span className="fx-sub">{sub}</span>}
+        {warn ? <span className="fx-sub fx-warn" title={warn}>OFF</span> : sub && <span className="fx-sub">{sub}</span>}
         {node.type === 'render' && <Count id={node.id} />}
       </div>
       {lay.rows.map((r, i) => {
@@ -411,6 +417,7 @@ export function NodeEditor() {
     return `M${a.x},${a.y} C${a.x + d},${a.y} ${b.x - d},${b.y} ${b.x},${b.y}`;
   };
 
+  const offLights = useMemo(() => inactiveLights(graph), [graph]);
   const linkedByNode = useMemo(() => {
     const m = new Map<string, Set<string>>();
     const out = new Set<string>();
@@ -478,6 +485,7 @@ export function NodeEditor() {
             selected={selected.includes(n.id)}
             linkedPorts={linkedByNode.m.get(n.id) ?? empty}
             outLinked={linkedByNode.out.has(n.id)}
+            warn={offLights.has(n.id) ? `Only the first ${MAX_LIGHTS} lights connected to Output are used` : undefined}
             onHeadDown={onHeadDown}
             onSockDown={onSockDown}
           />

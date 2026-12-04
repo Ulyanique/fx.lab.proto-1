@@ -12,7 +12,7 @@ import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT }
 import { GpuSim, gpuSimSupported } from './gpusim';
 import { GpuSorter } from './gpusort';
 import { SimClient, type SimFrame } from './simclient';
-import { MAX_ADVANCE, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
+import { MAX_ADVANCE, MAX_LIGHTS, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
 import { buildZip, type ZipEntry } from '../utils/zip';
 import type { Graph, RampStop } from './types';
 
@@ -382,7 +382,7 @@ export class Stage {
     this.hemi = new THREE.HemisphereLight('#8fa6d0', '#202020', 0.5);
     this.sunL = new THREE.DirectionalLight('#a9bcff', 1);
     this.scene.add(this.hemi, this.sunL);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < MAX_LIGHTS; i++) {
       const p = new THREE.PointLight('#ff9a45', 0, 0, 2);
       this.pts.push(p);
       this.scene.add(p);
@@ -602,7 +602,7 @@ export class Stage {
     (this.shared.uAmb.value as THREE.Vector3).set(0.55 * amb, 0.65 * amb, 0.85 * amb);
 
     const LP = this.shared.uLP.value as THREE.Vector3[], LC = this.shared.uLC.value as THREE.Vector3[];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < MAX_LIGHTS; i++) {
       const id = this.lightIds[i];
       if (id) {
         const I = Math.max(0, this.ev.num(id, 'intensity'));

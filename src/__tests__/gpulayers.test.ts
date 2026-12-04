@@ -68,3 +68,23 @@ describe('GPU particle layers', () => {
     for (const l of compile(g, true)) expect(l.gpu).toBe(false);
   });
 });
+
+describe('light limit', () => {
+  it('flags Light nodes beyond MAX_LIGHTS in Output link order', async () => {
+    const { MAX_LIGHTS, inactiveLights } = await import('../engine/simcore');
+    const { defaultParams } = await import('../engine/defs');
+    const g = normalizeGraph(clone(PRESETS.Campfire));
+    const out = g.nodes.find((n) => n.type === 'output')!;
+    g.links = g.links.filter((l) => !(l.to === out.id && g.nodes.find((n) => n.id === l.from)?.type === 'light'));
+    g.nodes = g.nodes.filter((n) => n.type !== 'light');
+    const ids = Array.from({ length: MAX_LIGHTS + 2 }, (_, i) => 'L' + i);
+    for (const id of ids) {
+      g.nodes.push({ id, type: 'light', x: 0, y: 0, params: defaultParams('light') });
+      g.links.push({ id: 'k' + id, from: id, to: out.id, port: 'in' });
+    }
+    expect([...inactiveLights(g)]).toEqual(ids.slice(MAX_LIGHTS));
+    const ev = new Evaluator();
+    ev.setGraph(g);
+    expect(compileGraph(ev).lights).toEqual(ids.slice(0, MAX_LIGHTS));
+  });
+});

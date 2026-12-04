@@ -42,6 +42,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
 | Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
 | Snapshot | `PNG` in the viewport |
+| Standalone HTML | `HTML` in the top bar: one `.html` file with the player and this effect inside (~670 KB). It opens straight from disk with no server, so you can send it to anyone |
 | GPU particles | Emitter › Simulation = `GPU`: the layer is simulated on the graphics card, up to ~1M particles (`GPU Count`). `Density ×` multiplies Rate and Burst, so an effect tuned on the CPU can be scaled up as is. The node shows `· GPU`. Where float render targets aren't available it shows `· GPU→CPU` and runs on the CPU instead |
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
@@ -78,6 +79,7 @@ The player plays `.fx.json` effects on any page without the editor: no React and
 - Imported effects go through the same check-and-repair as the editor's import.
 - Players stop rendering while scrolled out of view.
 - The offline renderer (mediabunny) is left out of this build.
+- The editor's **HTML** button uses the same player build. It's embedded gzipped into the editor bundle (`virtual:fxplayer-bundle`, `tools/fxplayer-bundle.ts`, about +230 KB) and inflated with `DecompressionStream` on export.
 - Demo with every preset, in dev: <http://localhost:5173/player.html>.
 
 ## Architecture
@@ -95,12 +97,15 @@ src/
     stage.ts      three.js scene, instanced particle layers (one interleaved buffer each), post-processing
     gpusim.ts     GPU particle solver: ping-pong float textures, spawn + forces + collisions in a fragment shader
     gpuemit.ts    emission bookkeeping for GPU layers (ring-buffer spawn ranges, live count)
+    gpusort.ts    GPU bitonic depth sort for non-additive GPU layers
     shaders.ts    particle + film-grain GLSL (attribute-fed and texture-fed vertex variants)
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
   player/         embeddable player: FxPlayer + <fx-player> (lib build: vite.player.config.ts)
   ui/             node editor, viewport, param controls, layout
+  utils/          zip writer, standalone HTML export
   store.ts        zustand store: graph, selection, undo/redo, library, persistence, clipboard
+tools/            build plugins (player bundle embedded in the editor)
 ```
 
 ### Undo history
@@ -118,9 +123,12 @@ The worker is inlined into the bundle (`?worker&inline`), so the single-file bui
 Emitters set to `GPU` skip the worker entirely. Their state lives in three `RGBA32F` textures: position + age, velocity + life, and size/rotation/temperature/seed. Each sub-step, a fragment shader reads last frame's textures and writes the next frame's, with multiple render targets so it takes one draw call. Particles sit in a ring buffer. The CPU only decides how many to spawn this step (same rules as the CPU solver: rate, burst, delay, duration), and the shader respawns that wrapping slot range with a per-slot hash RNG. All modifiers are supported: Force, Drag, Turbulence (curl of simplex noise), Buoyancy, Vortex, Point Force, Wind, Ground and Size Over Life. The particle vertex shader reads the textures via `gl_InstanceID`, so particle data never round-trips to the CPU.
 
 Differences from the CPU path:
-- GPU layers aren't depth-sorted, which is fine for additive materials (fire, sparks, glow).
-- Turbulence uses a different noise function, so the motion is similar but not identical.
 - The particle count in the overlay (`GPU ~N`) is an estimate from the emission history.
+- Particles are spawned with a different random sequence than on the CPU, so the effect looks the same but isn't identical particle for particle.
+
+Turbulence is the same improved-Perlin curl field as on the CPU: the shader uses the CPU's permutation table, and values match to float precision.
+
+Layers that aren't fully additive (`Additive < 0.99`, the same rule as the CPU path) are depth-sorted every frame on the GPU. A key pass writes (−view depth, index) into an `RG32F` texture, with dead slots last. A bitonic sorting network then runs in log²N passes, and the vertex shader draws particles in the sorted order. That's about 170 passes for 200k particles. The sort is deterministic, ties included.
 
 The simulation is deterministic, so offline renders are exactly repeatable.
 

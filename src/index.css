@@ -49,6 +49,7 @@ button { font: inherit; cursor: pointer; }
 .fx-chev { padding: 0; width: 10px; background: none; border: 0; color: #666; font-size: 9px; }
 .fx-chev:hover { color: #fff; }
 .fx-sub { margin-left: auto; color: #6a6a6a; font-size: 9.5px; letter-spacing: 0; text-transform: none; }
+.fx-sub.fx-warn { color: #e0a040; letter-spacing: .08em; cursor: help; }
 .fx-row { position: relative; height: 20px; display: flex; align-items: center; justify-content: space-between; padding: 0 10px; color: #9a9a9a; }
 .fx-row:hover { background: rgba(255,255,255,.03); }
 .fx-num { cursor: ew-resize; }

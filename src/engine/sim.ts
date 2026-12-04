@@ -92,7 +92,6 @@ export class ParticleSystem {
         unit();
         dx = ox + nx * j; dy = oy + ny * j; dz = oz + nz * j;
         const l = Math.hypot(dx, dy, dz) || 1; dx /= l; dy /= l; dz /= l;
-        if (shape === 'Disc' || shape === 'Ring') { /* keep horizontal feel */ }
       } else {
         const c = 1 - r() * (1 - cosSpread), s = Math.sqrt(Math.max(0, 1 - c * c)), a = r() * TAU;
         dx = s * Math.cos(a); dy = c; dz = s * Math.sin(a);

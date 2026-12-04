@@ -18,6 +18,8 @@ export const MAX_SUBSTEP = 1 / 30;
 /** Sim never advances more than this per call (tab was hidden, worker stalled, …). */
 export const MAX_ADVANCE = 1 / 10;
 export const MAX_PARTICLES = 40000;
+/** Point lights the renderer supports (PARTICLE_FRAG has matching uLP/uLC[3]); extra Light nodes are ignored and flagged in the editor. */
+export const MAX_LIGHTS = 3;
 /** Limit for GPU-simulated layers (1024² state texels). */
 export const GPU_MAX_PARTICLES = 1 << 20;
 
@@ -66,7 +68,16 @@ export function compileGraph(ev: Evaluator, gpuOk = false): { outId?: string; la
     const sig = chain.map((c) => c.id + ':' + c.type).join('>') + '|' + cap + '|' + seed + (gpu ? '|gpu' : '');
     layers.push({ id: sid, chain, cap, seed, sig, gpu });
   }
-  return { outId: out?.id, layers, lights: lights.slice(0, 3) };
+  return { outId: out?.id, layers, lights: lights.slice(0, MAX_LIGHTS) };
+}
+
+/** Light nodes wired into the Output beyond MAX_LIGHTS (same order compileGraph uses). */
+export function inactiveLights(g: Graph): Set<string> {
+  const out = g.nodes.find((n) => n.type === 'output');
+  if (!out) return new Set();
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const lights = g.links.filter((l) => l.to === out.id && l.port === 'in' && byId.get(l.from)?.type === 'light').map((l) => l.from);
+  return new Set(lights.slice(MAX_LIGHTS));
 }
 
 /** Cheap structural signature: changes only when the set of nodes/links or emitter capacity/seed changes. */
