@@ -139,8 +139,7 @@ Emitters set to `GPU` skip the worker entirely. Their state lives in three `RGBA
 
 The live count (`GPU N` in the overlay, the badge on the node) is exact: a shader sums the alive flags in 16×16 blocks down to one texel, which is read back asynchronously (PBO + fence), so the pipeline never waits. It lags by a frame or two; until the first readback arrives (e.g. right after a seek) an estimate from the emission history is shown as `GPU ~N`.
 
-Differences from the CPU path:
-- None in what gets spawned: every particle draws from its own random stream keyed by the emitter seed and its emission number (`ParticleRng` in `noise.ts`, mirrored in GLSL), so particle #k is born identical on the CPU and the GPU however the time is split into steps. With `Density × = 1` and the same steps (scrubbing, offline render) both paths give practically the same picture; only float32 rounding differs. Live playback steps by frame time, which differs per path.
+Parity with the CPU path: every particle draws from its own random stream keyed by the emitter seed and its emission number (`ParticleRng` in `noise.ts`, mirrored in GLSL), so particle #k is born identical on the CPU and the GPU however the time is split into steps. With `Density × = 1` and the same steps (scrubbing, offline render) both paths give practically the same picture; only float32 rounding differs. Live playback steps by frame time, which differs per path.
 
 Turbulence is the same improved-Perlin curl field as on the CPU: the shader uses the CPU's permutation table, and values match to float precision.
 
