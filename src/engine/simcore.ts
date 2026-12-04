@@ -133,6 +133,17 @@ export class SimCore {
     this.layers.forEach((l) => l.sys.reset());
   }
 
+  /** Restart and simulate up to time t (scrubbing). Same sub-stepping as normal playback. */
+  seek(t: number) {
+    this.restart();
+    let left = Math.max(0, t);
+    while (left > 1e-6) {
+      const h = Math.min(left, MAX_ADVANCE);
+      this.advance(h);
+      left -= h;
+    }
+  }
+
   /** Give a packed buffer back so it can be reused (ignored if the layer changed in the meantime). */
   recycle(id: string, sig: string, buf: Float32Array) {
     const L = this.layers.get(id);
@@ -210,7 +221,7 @@ export class SimCore {
 export type ToSim =
   | { type: 'graph'; graph: Graph }
   | { type: 'gpu'; ok: boolean }
-  | { type: 'restart'; epoch: number }
+  | { type: 'restart'; epoch: number; t?: number }
   | { type: 'step'; epoch: number; dt: number; view: View; recycle: { id: string; sig: string; buf: Float32Array }[] };
 
 export type FromSim = { type: 'frame'; epoch: number; t: number; ms: number; layers: PackedLayer[] };

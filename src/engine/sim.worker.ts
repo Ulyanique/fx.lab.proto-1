@@ -15,7 +15,8 @@ self.onmessage = (e: MessageEvent<ToSim>) => {
       break;
     case 'restart':
       epoch = m.epoch;
-      core.restart();
+      if (m.t) core.seek(m.t);
+      else core.restart();
       break;
     case 'step': {
       for (const r of m.recycle) core.recycle(r.id, r.sig, r.buf);

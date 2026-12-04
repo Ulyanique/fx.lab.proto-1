@@ -1,0 +1,109 @@
+/**
+ * Keyframe animation of float params. A node's `anim[param]` is a time-sorted key list; the curve is held
+ * flat before the first and after the last key. `i` is the interpolation from this key to the next one.
+ */
+export type Interp = 'smooth' | 'linear' | 'step';
+export const INTERPS: Interp[] = ['smooth', 'linear', 'step'];
+
+export interface Key { t: number; v: number; i?: Interp }
+
+/** Keys closer than this (seconds) are the same key. */
+export const KEY_EPS = 1e-3;
+export const MAX_KEYS = 500;
+export const MAX_KEY_TIME = 600;
+
+/** Last key index with t <= time (−1 before the first key). */
+function seg(keys: Key[], t: number): number {
+  let lo = 0, hi = keys.length - 1;
+  if (t < keys[0].t) return -1;
+  if (t >= keys[hi].t) return hi;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (keys[mid].t <= t) lo = mid; else hi = mid;
+  }
+  return lo;
+}
+
+/** Monotone (no-overshoot) tangent at key k: harmonic mean of neighbouring slopes, flat at extremes and ends. */
+function tangent(keys: Key[], k: number): number {
+  if (k <= 0 || k >= keys.length - 1) return 0;
+  const a = keys[k - 1], b = keys[k], c = keys[k + 1];
+  const d0 = (b.v - a.v) / Math.max(1e-9, b.t - a.t);
+  const d1 = (c.v - b.v) / Math.max(1e-9, c.t - b.t);
+  if (d0 * d1 <= 0) return 0;
+  return (2 * d0 * d1) / (d0 + d1);
+}
+
+/** Value of the curve at time t. */
+export function sampleCurve(keys: Key[], t: number): number {
+  const n = keys.length;
+  if (n === 0) return 0;
+  const k = seg(keys, t);
+  if (k < 0) return keys[0].v;
+  if (k >= n - 1) return keys[n - 1].v;
+  const a = keys[k], b = keys[k + 1];
+  const h = b.t - a.t;
+  if (h <= 0) return b.v;
+  const s = (t - a.t) / h;
+  switch (a.i ?? 'smooth') {
+    case 'step': return a.v;
+    case 'linear': return a.v + (b.v - a.v) * s;
+    default: {
+      const m0 = tangent(keys, k) * h, m1 = tangent(keys, k + 1) * h;
+      const s2 = s * s, s3 = s2 * s;
+      return (2 * s3 - 3 * s2 + 1) * a.v + (s3 - 2 * s2 + s) * m0 + (-2 * s3 + 3 * s2) * b.v + (s3 - s2) * m1;
+    }
+  }
+}
+
+/** Index of the key at time t (within KEY_EPS), or −1. */
+export function keyAt(keys: Key[] | undefined, t: number, eps = KEY_EPS): number {
+  if (!keys) return -1;
+  for (let i = 0; i < keys.length; i++) if (Math.abs(keys[i].t - t) <= eps) return i;
+  return -1;
+}
+
+/** New key list with a key at t set to v (replacing one within eps, keeping its interpolation). */
+export function upsertKey(keys: Key[] | undefined, t: number, v: number, i?: Interp, eps = KEY_EPS): Key[] {
+  const list = keys ? keys.slice() : [];
+  const at = keyAt(list, t, eps);
+  if (at >= 0) {
+    list[at] = { ...list[at], v, ...(i ? { i } : {}) };
+    return list;
+  }
+  const k: Key = i ? { t, v, i } : { t, v };
+  let pos = list.findIndex((q) => q.t > t);
+  if (pos < 0) pos = list.length;
+  list.splice(pos, 0, k);
+  return list;
+}
+
+/** Key list without the key at t (null when nothing is left). */
+export function removeKey(keys: Key[] | undefined, t: number, eps = KEY_EPS): Key[] | null {
+  if (!keys) return null;
+  const list = keys.filter((k) => Math.abs(k.t - t) > eps);
+  return list.length ? list : null;
+}
+
+/** Coerce raw (imported) keys: finite, clamped, sorted, de-duplicated. Returns null if nothing usable. */
+export function sanitizeKeys(raw: unknown, min?: number, max?: number): Key[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: Key[] = [];
+  for (const k of raw) {
+    if (!k || typeof k !== 'object') continue;
+    const t = Number((k as Key).t), v0 = Number((k as Key).v);
+    if (!Number.isFinite(t) || !Number.isFinite(v0) || t < 0 || t > MAX_KEY_TIME) continue;
+    let v = v0;
+    if (min !== undefined) v = Math.max(min, v);
+    if (max !== undefined) v = Math.min(max, v);
+    const i = (k as Key).i;
+    out.push(INTERPS.includes(i as Interp) && i !== 'smooth' ? { t, v, i } : { t, v });
+  }
+  out.sort((a, b) => a.t - b.t);
+  const dedup: Key[] = [];
+  for (const k of out) {
+    if (dedup.length && k.t - dedup[dedup.length - 1].t <= KEY_EPS) dedup[dedup.length - 1] = k;
+    else dedup.push(k);
+  }
+  return dedup.length ? dedup.slice(0, MAX_KEYS) : null;
+}

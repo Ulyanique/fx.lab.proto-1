@@ -484,6 +484,15 @@ export class Stage {
     for (const L of this.layers.values()) L.reset();
   }
 
+  /** Jump to time t: the simulation re-runs from 0 up to t (CPU layers in the worker, GPU layers here). */
+  seek(t: number) {
+    if (this.offline) return;
+    this.t = Math.max(0, t);
+    this.sim.seek(this.t);
+    this.freed = [];
+    for (const L of this.layers.values()) L.reset();
+  }
+
   get recording(): Recording | null {
     return this.rec?.info ?? null;
   }

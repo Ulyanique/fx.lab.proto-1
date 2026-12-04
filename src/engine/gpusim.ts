@@ -284,7 +284,7 @@ export class GpuSim {
   advanceTo(t: number, ev: Evaluator) {
     let left = t - this.time;
     if (left <= 1e-6) return;
-    left = Math.min(left, 0.1);
+    left = Math.min(left, 600); // live playback advances ≤ 0.1 s per frame; seeks catch up in one go
     while (left > 1e-6) {
       const h = Math.min(left, MAX_SUBSTEP);
       left -= h;

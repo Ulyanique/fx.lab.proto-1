@@ -28,6 +28,8 @@ export class SimClient {
         const f = e.data;
         if (f.epoch !== this.epoch) return; // answered a request from before a restart
         this.latest = f;
+        this.seekBusy = false;
+        if (this.queuedSeek !== null) { const t = this.queuedSeek; this.queuedSeek = null; this.seek(t); }
       };
       this.worker.onerror = (e) => {
         console.warn('[fxlab] sim worker failed, falling back to main thread', e.message);
@@ -67,12 +69,30 @@ export class SimClient {
   }
 
   restart() {
+    this.queuedSeek = null;
+    this.reset(0);
+  }
+
+  private reset(t: number) {
     this.epoch++;
     this.pendingDt = 0;
     this.latest = null;
-    if (this.worker) this.post({ type: 'restart', epoch: this.epoch });
+    if (this.worker) this.post({ type: 'restart', epoch: this.epoch, t });
+    else if (t > 0) this.local!.seek(t);
     else this.local!.restart();
   }
+
+  /**
+   * Jump to time t (re-simulates from 0). While the worker is still busy with a previous seek, only the
+   * newest target is kept, so scrubbing never builds up a queue.
+   */
+  seek(t: number) {
+    if (this.worker && this.seekBusy) { this.queuedSeek = t; return; }
+    this.seekBusy = !!this.worker;
+    this.reset(t);
+  }
+  private seekBusy = false;
+  private queuedSeek: number | null = null;
 
   /** Newest finished frame, if any arrived since the last poll. */
   poll(): SimFrame | null {

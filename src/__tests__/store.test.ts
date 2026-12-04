@@ -105,6 +105,10 @@ describe('store', () => {
     const r = S().graph.nodes.find((n) => n.type === 'render')!;
     expect(() => {
       S().setParam(e.id, 'rate', 5);
+      S().setAnim(e.id, 'rate', [{ t: 0, v: 1 }, { t: 1, v: 2 }]);
+      deepFreeze(S().graph);
+      S().setAnim(e.id, 'speed', [{ t: 0, v: 1 }]);
+      S().setAnim(e.id, 'rate', null);
       S().setParam(r.id, 'ramp', [{ p: 0, c: '#000000' }, { p: 1, c: '#ffffff' }]);
       S().moveNodes([e.id], 10, 10);
       S().toggleCollapse(e.id);

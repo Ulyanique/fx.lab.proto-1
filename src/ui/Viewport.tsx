@@ -76,6 +76,8 @@ export function Viewport() {
   useEffect(() => { stage.current?.setGraph(graph); }, [graph]);
   useEffect(() => { if (stage.current) stage.current.playing = playing; }, [playing]);
   useEffect(() => { stage.current?.restart(); }, [restartTick]);
+  const seekReq = useStore((s) => s.seekReq);
+  useEffect(() => { if (seekReq) stage.current?.seek(seekReq.t); }, [seekReq]);
   useEffect(() => { stage.current?.setAutoRotate(orbit); }, [orbit]);
 
   return (

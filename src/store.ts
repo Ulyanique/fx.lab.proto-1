@@ -3,6 +3,7 @@ import { DEFS, FRAME_COLORS, FRAME_MIN_H, FRAME_MIN_W, defaultParams, normalizeG
 import { W as NODE_W, layoutNode } from './ui/layout';
 import { PRESETS, clone } from './engine/presets';
 import type { GFrame, GLink, GNode, Graph, ParamValue } from './engine/types';
+import type { Key } from './engine/anim';
 
 const LS_GRAPH = 'fxlab.graph.v1';
 const LS_LIB = 'fxlab.library.v1';
@@ -159,6 +160,14 @@ interface Store {
   paste: (at?: { x: number; y: number }) => string[];
   moveNodes: (ids: string[], dx: number, dy: number) => void;
   setParam: (id: string, key: string, v: ParamValue) => void;
+  /** Replace a param's keyframes (null/empty removes the animation). No snapshot — call snapshot() first. */
+  setAnim: (id: string, key: string, keys: Key[] | null) => void;
+  /** Ask the viewport to jump to time t (re-simulates from 0). */
+  seek: (t: number) => void;
+  seekReq: { t: number; n: number } | null;
+  /** curve shown in the timeline */
+  animFocus: { id: string; key: string } | null;
+  setAnimFocus: (f: { id: string; key: string } | null) => void;
   toggleCollapse: (id: string) => void;
   select: (ids: string[]) => void;
   connect: (from: string, to: string, port: string) => boolean;
@@ -306,6 +315,24 @@ export const useStore = create<Store>((set, get) => ({
     set((s) => ({
       graph: { ...s.graph, nodes: s.graph.nodes.map((n) => (n.id === id ? { ...n, params: { ...n.params, [key]: v } } : n)) },
     })),
+  setAnim: (id, key, keys) =>
+    set((s) => ({
+      graph: {
+        ...s.graph,
+        nodes: s.graph.nodes.map((n) => {
+          if (n.id !== id) return n;
+          const anim = { ...(n.anim ?? {}) };
+          if (keys && keys.length) anim[key] = keys; else delete anim[key];
+          const nn: GNode = { ...n, anim };
+          if (!Object.keys(anim).length) delete nn.anim;
+          return nn;
+        }),
+      },
+    })),
+  seekReq: null,
+  animFocus: null,
+  setAnimFocus: (f) => set({ animFocus: f }),
+  seek: (t) => set((s) => ({ seekReq: { t: Math.max(0, t), n: (s.seekReq?.n ?? 0) + 1 } })),
   toggleCollapse: (id) =>
     set((s) => ({ graph: { ...s.graph, nodes: s.graph.nodes.map((n) => (n.id === id ? { ...n, collapsed: !n.collapsed } : n)) } })),
   select: (ids) => set({ selected: ids }),

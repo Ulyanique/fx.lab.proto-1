@@ -1,5 +1,6 @@
 import { DEFS, defaultParams } from './defs';
 import { perlin } from './noise';
+import { sampleCurve } from './anim';
 import type { GNode, Graph, ParamValue } from './types';
 
 /** Evaluates node parameters (incl. values wired into param sockets) at the current time. */
@@ -46,6 +47,8 @@ export class Evaluator {
   num(id: string, key: string): number {
     const from = this.inLink.get(id + '|' + key);
     if (from) return this.value(from);
+    const keys = this.byId.get(id)?.anim?.[key];
+    if (keys && keys.length) return sampleCurve(keys, this.t);
     const v = this.param(id, key);
     return typeof v === 'number' ? v : Number(v) || 0;
   }

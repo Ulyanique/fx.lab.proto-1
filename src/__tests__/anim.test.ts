@@ -1,0 +1,117 @@
+import { describe, expect, it } from 'vitest';
+import { keyAt, removeKey, sampleCurve, sanitizeKeys, upsertKey, type Key } from '../engine/anim';
+import { normalizeGraph } from '../engine/defs';
+import { Evaluator } from '../engine/evaluator';
+import { PRESETS, clone } from '../engine/presets';
+import { SimCore, type View } from '../engine/simcore';
+import { useStore } from '../store';
+
+const K = (t: number, v: number, i?: Key['i']): Key => (i ? { t, v, i } : { t, v });
+
+describe('animation curves', () => {
+  it('holds outside the key range and hits keys exactly', () => {
+    const keys = [K(1, 10), K(2, 30), K(4, 20)];
+    expect(sampleCurve(keys, 0)).toBe(10);
+    expect(sampleCurve(keys, 9)).toBe(20);
+    for (const k of keys) expect(sampleCurve(keys, k.t)).toBeCloseTo(k.v, 9);
+    expect(sampleCurve([], 1)).toBe(0);
+    expect(sampleCurve([K(3, 7)], 0)).toBe(7);
+  });
+
+  it('linear and step segments', () => {
+    expect(sampleCurve([K(0, 0, 'linear'), K(2, 10)], 0.5)).toBeCloseTo(2.5, 9);
+    expect(sampleCurve([K(0, 4, 'step'), K(2, 10)], 1.99)).toBe(4);
+  });
+
+  it('smooth never overshoots the keys (monotone)', () => {
+    const keys = [K(0, 0), K(1, 10), K(1.2, 10.5), K(3, 0), K(3.1, 8)];
+    for (let k = 0; k < keys.length - 1; k++) {
+      const a = keys[k], b = keys[k + 1];
+      const lo = Math.min(a.v, b.v), hi = Math.max(a.v, b.v);
+      for (let s = 0; s <= 50; s++) {
+        const v = sampleCurve(keys, a.t + ((b.t - a.t) * s) / 50);
+        expect(v).toBeGreaterThanOrEqual(lo - 1e-9);
+        expect(v).toBeLessThanOrEqual(hi + 1e-9);
+      }
+    }
+  });
+
+  it('upsert / remove / keyAt keep keys sorted and unique', () => {
+    let keys = upsertKey(undefined, 2, 5);
+    keys = upsertKey(keys, 1, 3);
+    keys = upsertKey(keys, 3, 9, 'step');
+    keys = upsertKey(keys, 2.0005, 6); // same key (eps)
+    expect(keys).toEqual([K(1, 3), K(2, 6), K(3, 9, 'step')]);
+    expect(keyAt(keys, 3)).toBe(2);
+    expect(removeKey(keys, 2)).toEqual([K(1, 3), K(3, 9, 'step')]);
+    expect(removeKey([K(1, 1)], 1)).toBeNull();
+  });
+
+  it('sanitizes imported keys', () => {
+    const raw = [{ t: 2, v: 500 }, { t: 'x', v: 1 }, { t: 1, v: -5, i: 'bogus' }, { t: 1.0004, v: 3, i: 'linear' }, { t: -1, v: 0 }, null];
+    expect(sanitizeKeys(raw, 0, 100)).toEqual([K(1.0004, 3, 'linear'), K(2, 100)]);
+    expect(sanitizeKeys('nope')).toBeNull();
+    expect(sanitizeKeys([])).toBeNull();
+  });
+});
+
+describe('animated params in graphs', () => {
+  const base = () => normalizeGraph(clone(PRESETS.Campfire));
+
+  it('normalizeGraph keeps valid anim, drops structural/unknown params, presets stay without anim', () => {
+    const g: any = base();
+    const em = g.nodes.find((n: any) => n.type === 'emitter');
+    em.anim = { rate: [{ t: 0, v: 10 }, { t: 1, v: 5000 }], max: [{ t: 0, v: 1 }], nope: [{ t: 0, v: 1 }] };
+    const n = normalizeGraph(g).nodes.find((x) => x.id === em.id)!;
+    expect(Object.keys(n.anim!)).toEqual(['rate']);
+    expect(n.anim!.rate[1].v).toBe(1000); // clamped to the param max
+    expect(base().nodes.every((x) => !('anim' in x))).toBe(true);
+  });
+
+  it('Evaluator samples the curve; a wired socket wins', () => {
+    const g = base();
+    const em = g.nodes.find((n) => n.type === 'emitter')!;
+    em.anim = { speed: [K(0, 1, 'linear'), K(2, 5)] };
+    const ev = new Evaluator();
+    ev.setGraph(g);
+    ev.frame(1);
+    expect(ev.num(em.id, 'speed')).toBeCloseTo(3, 9);
+    g.nodes.push({ id: 'val', type: 'value', x: 0, y: 0, params: { v: 42 } });
+    g.links.push({ id: 'lv', from: 'val', to: em.id, port: 'speed' });
+    ev.setGraph(g);
+    ev.frame(1);
+    expect(ev.num(em.id, 'speed')).toBe(42);
+  });
+
+  it('store setAnim is immutable and removes empty anim', () => {
+    useStore.getState().loadGraph(base());
+    const before = useStore.getState().graph;
+    const id = before.nodes.find((n) => n.type === 'emitter')!.id;
+    useStore.getState().setAnim(id, 'rate', [K(0, 1), K(1, 2)]);
+    const g1 = useStore.getState().graph;
+    expect(before.nodes.find((n) => n.id === id)!.anim).toBeUndefined();
+    expect(g1.nodes.find((n) => n.id === id)!.anim!.rate).toHaveLength(2);
+    useStore.getState().setAnim(id, 'rate', null);
+    expect(useStore.getState().graph.nodes.find((n) => n.id === id)!.anim).toBeUndefined();
+  });
+
+  it('animation drives the simulation (rate keyed to 0 → no new particles)', () => {
+    const g = base();
+    for (const n of g.nodes) if (n.type === 'emitter') { n.params.burst = 0; n.anim = { rate: [K(0, 0, 'step'), K(0.5, 0)] }; }
+    const core = new SimCore();
+    core.setGraph(g);
+    for (let i = 0; i < 30; i++) core.advance(1 / 60);
+    const view: View = { cam: [0, 2, 8], fwd: [0, 0, -1] };
+    expect(core.pack(view).every((p) => p.n === 0)).toBe(true);
+  });
+
+  it('SimCore.seek lands on the target time with particles alive', () => {
+    const core = new SimCore();
+    core.setGraph(base());
+    core.seek(2.5);
+    expect(core.t).toBeCloseTo(2.5, 9);
+    expect(core.pack({ cam: [0, 2, 8], fwd: [0, 0, -1] }).some((p) => p.n > 0)).toBe(true);
+    core.seek(0);
+    expect(core.t).toBe(0);
+  });
+});

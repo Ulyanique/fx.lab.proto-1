@@ -1,3 +1,4 @@
+import { sanitizeKeys, type Key } from './anim';
 import type { GFrame, GLink, GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
 
 type Extra = Partial<ParamDef>;
@@ -230,7 +231,17 @@ export function normalizeGraph(g: any): Graph {
     const raw = n.params && typeof n.params === 'object' ? n.params : {};
     const params: Record<string, ParamValue> = {};
     for (const p of def.params) params[p.key] = sanitizeParam(p, raw[p.key]);
-    nodes.push({ id, type: n.type, x: Number(n.x) || 0, y: Number(n.y) || 0, params, collapsed: !!n.collapsed });
+    const node: GNode = { id, type: n.type, x: Number(n.x) || 0, y: Number(n.y) || 0, params, collapsed: !!n.collapsed };
+    if (n.anim && typeof n.anim === 'object') {
+      const anim: Record<string, Key[]> = {};
+      for (const p of def.params) {
+        if (!isFloatSocket(p)) continue; // structural params (max, seed, loop…) are not animatable
+        const keys = sanitizeKeys(n.anim[p.key], p.min, p.max);
+        if (keys) anim[p.key] = keys;
+      }
+      if (Object.keys(anim).length) node.anim = anim;
+    }
+    nodes.push(node);
   }
   if (!hasOutput) {
     const x = nodes.reduce((m, n) => Math.max(m, n.x + 270), 0);

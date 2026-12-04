@@ -5,6 +5,7 @@ import { probeGpuSim } from '../engine/gpuemit';
 import type { GNode, PortType, RampStop } from '../engine/types';
 import { useStore } from '../store';
 import { BoolField, ColorField, NumField, RampField, SelectField } from './controls';
+import { AnimNum } from './AnimField';
 import { CAT_COLOR, HEAD, TYPE_COLOR, W, graphBounds, layoutNode, nodesInFrames, type Layout } from './layout';
 import { FrameView } from './Frames';
 import { Minimap } from './Minimap';
@@ -123,7 +124,8 @@ const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outL
         const start = () => snapshot();
         switch (p.type) {
           case 'float':
-            return <NumField key={p.key} def={p} value={Number(v)} linked={linked} onStart={start} onChange={(x) => setParam(node.id, p.key, x)} />;
+            if (p.socket === false) return <NumField key={p.key} def={p} value={Number(v)} linked={linked} onStart={start} onChange={(x) => setParam(node.id, p.key, x)} />;
+            return <AnimNum key={p.key} node={node} p={p} linked={linked} />;
           case 'select':
             return <SelectField key={p.key} def={p} value={String(v)} onStart={start} onChange={(x) => setParam(node.id, p.key, x)} />;
           case 'bool':
@@ -259,6 +261,12 @@ export function NodeEditor() {
       if (['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName)) return;
       const s = useStore.getState();
       const mod = e.ctrlKey || e.metaKey;
+      if (t.closest?.('.fx-timeline')) {
+        // the timeline handles its own keys (Delete = remove key, Home = go to start…); undo/redo stay global
+        if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? s.redo() : s.undo(); }
+        else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); s.redo(); }
+        return;
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         s.removeNodes(s.selected); // store keeps the Output node
       } else if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); s.duplicate(s.selected); }

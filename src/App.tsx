@@ -5,6 +5,7 @@ import type { Graph } from './engine/types';
 import { hasHistory, useStore } from './store';
 import { exportPlayerHtml } from './utils/htmlExport';
 import { NodeEditor } from './ui/NodeEditor';
+import { Timeline } from './ui/Timeline';
 import { Viewport } from './ui/Viewport';
 
 function download(name: string, data: string | Blob) {
@@ -150,8 +151,9 @@ export default function App() {
         <button onClick={() => useStore.getState().restart()}>RESTART</button>
       </header>
       <div ref={main} className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <div className="fx-vp h-[45%] w-full md:h-full md:w-[var(--vw)]" style={{ ['--vw' as string]: split + '%' }}>
-          <Viewport />
+        <div className="fx-vp flex h-[55%] w-full flex-col md:h-full md:w-[var(--vw)]" style={{ ['--vw' as string]: split + '%' }}>
+          <div className="relative min-h-0 flex-1"><Viewport /></div>
+          <Timeline />
         </div>
         <div className="fx-split hidden md:block" onPointerDown={startSplit} />
         <div className="relative flex min-h-0 min-w-0 flex-1">

@@ -1,3 +1,5 @@
+import type { Key } from './anim';
+
 export type PortType = 'particles' | 'layer' | 'float';
 export type RampStop = { p: number; c: string };
 export type ParamValue = number | string | boolean | RampStop[];
@@ -33,6 +35,8 @@ export interface GNode {
   y: number;
   params: Record<string, ParamValue>;
   collapsed?: boolean;
+  /** keyframed float params (see anim.ts); a wired socket still wins over the curve */
+  anim?: Record<string, Key[]>;
 }
 
 export interface GLink {
