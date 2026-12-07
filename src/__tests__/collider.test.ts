@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { defaultParams, normalizeGraph } from '../engine/defs';
-import { collide, type Collider } from '../engine/sim';
+import * as THREE from 'three';
+import { collide, quatXYZ, type Collider } from '../engine/sim';
 import { SimCore, STRIDE, OFF_POS } from '../engine/simcore';
 import type { Graph } from '../engine/types';
 
 const C = (o: Partial<Collider>): Collider => ({
-  box: false, inside: false, kill: false, cx: 0, cy: 0, cz: 0, hx: 1, hy: 1, hz: 1, bounce: 0.5, fr: 1, ...o,
+  box: false, inside: false, kill: false, cx: 0, cy: 0, cz: 0, hx: 1, hy: 1, hz: 1, bounce: 0.5, fr: 1, ox: 0, oy: 0, oz: 0, ow: 1, ...o,
 });
 const one = (p: number[], v: number[]) => ({ pos: new Float32Array(p), vel: new Float32Array(v) });
 
@@ -41,6 +42,30 @@ describe('collide()', () => {
     expect(collide(pos, vel, 0, C({ box: true, inside: true, cy: 1, hx: 2, hy: 1, hz: 1, bounce: 0.25, fr: 0.5 }))).toBe(true);
     expect([...pos]).toEqual([2, 0, 0.5]);
     expect([vel[0], vel[1], vel[2]].map((x) => +x.toFixed(4))).toEqual([-0.25, 0.25, 0.5]);
+  });
+});
+
+describe('rotated box', () => {
+  it('quatXYZ matches THREE.Quaternion.setFromEuler (XYZ)', () => {
+    for (const [x, y, z] of [[0, 0, 0], [30, 0, 0], [10, -70, 145], [-180, 45, 90]]) {
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(x * Math.PI / 180, y * Math.PI / 180, z * Math.PI / 180, 'XYZ'));
+      const [a, b, c, d] = quatXYZ(x, y, z);
+      expect([a, b, c, d].map((v) => +v.toFixed(9))).toEqual([q.x, q.y, q.z, q.w].map((v) => +v.toFixed(9)));
+    }
+  });
+
+  it('collides in the box frame: a corner rotated onto +X catches a point the axis-aligned box misses', () => {
+    const [ox, oy, oz, ow] = quatXYZ(0, 0, 45);
+    const rot = C({ box: true, ox, oy, oz, ow, bounce: 1 });
+    const { pos, vel } = one([1.2, 0, 0], [-1, 0, 0]);
+    expect(collide(pos, vel, 0, C({ box: true }))).toBe(false); // outside the unrotated box
+    expect(collide(pos, vel, 0, rot)).toBe(true);
+    // back in the box frame the point sits on a face, not inside
+    const l = new THREE.Vector3(pos[0], pos[1], pos[2]).applyQuaternion(new THREE.Quaternion(ox, oy, oz, ow).invert());
+    expect(Math.max(Math.abs(l.x), Math.abs(l.y))).toBeCloseTo(1, 5);
+    // the velocity component into that face was reflected (speed kept with bounce 1)
+    expect(Math.hypot(vel[0], vel[1], vel[2])).toBeCloseTo(1, 5);
+    expect(collide(pos, vel, 0, rot)).toBe(false); // resolved
   });
 });
 

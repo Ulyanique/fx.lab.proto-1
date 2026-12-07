@@ -715,6 +715,9 @@ export class Stage {
       const box = ev.str(n.id, 'shape') === 'Box';
       m.geometry = box ? this.colliderGeo.Box : display === 'Wire' ? this.colliderGeo.SphereWire : this.colliderGeo.Sphere;
       m.position.set(ev.num(n.id, 'px'), ev.num(n.id, 'py'), ev.num(n.id, 'pz'));
+      const D = Math.PI / 180;
+      if (box) m.rotation.set(ev.num(n.id, 'rx') * D, ev.num(n.id, 'ry') * D, ev.num(n.id, 'rz') * D);
+      else m.rotation.set(0, 0, 0);
       if (box) m.scale.set(ev.num(n.id, 'sx'), ev.num(n.id, 'sy'), ev.num(n.id, 'sz'));
       else m.scale.setScalar(ev.num(n.id, 'radius'));
       const mat = m.material, wire = display === 'Wire';

@@ -12,12 +12,38 @@ export interface Collider {
   bounce: number;
   /** tangential velocity factor after a hit: 1 − friction·min(1, 8·dt) (same as Ground) */
   fr: number;
+  /** box orientation as a unit quaternion (Euler XYZ like three.js); identity for spheres */
+  ox: number; oy: number; oz: number; ow: number;
+}
+
+/** Unit quaternion from Euler angles in degrees, XYZ order (same as THREE.Euler/Quaternion). */
+export function quatXYZ(rx: number, ry: number, rz: number): [number, number, number, number] {
+  const d = Math.PI / 360;
+  const c1 = Math.cos(rx * d), c2 = Math.cos(ry * d), c3 = Math.cos(rz * d);
+  const s1 = Math.sin(rx * d), s2 = Math.sin(ry * d), s3 = Math.sin(rz * d);
+  return [
+    s1 * c2 * c3 + c1 * s2 * s3,
+    c1 * s2 * c3 - s1 * c2 * s3,
+    c1 * c2 * s3 + s1 * s2 * c3,
+    c1 * c2 * c3 - s1 * s2 * s3,
+  ];
+}
+
+const QV = new Float64Array(3);
+/** QV = rotate (x, y, z) by quaternion (qx, qy, qz, qw): v + 2w(u×v) + 2u×(u×v). */
+function qrot(qx: number, qy: number, qz: number, qw: number, x: number, y: number, z: number) {
+  const tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x);
+  QV[0] = x + qw * tx + (qy * tz - qz * ty);
+  QV[1] = y + qw * ty + (qz * tx - qx * tz);
+  QV[2] = z + qw * tz + (qx * ty - qy * tx);
 }
 
 export function colliderOf(ev: Evaluator, id: string, dt: number): Collider {
   const M = (k: string) => ev.num(id, k);
   const box = ev.str(id, 'shape') === 'Box';
+  const [ox, oy, oz, ow] = box ? quatXYZ(M('rx'), M('ry'), M('rz')) : [0, 0, 0, 1];
   return {
+    ox, oy, oz, ow,
     box, inside: ev.str(id, 'mode') === 'Inside', kill: !!ev.param(id, 'kill'),
     cx: M('px'), cy: M('py'), cz: M('pz'),
     hx: box ? M('sx') / 2 : M('radius'), hy: box ? M('sy') / 2 : 0, hz: box ? M('sz') / 2 : 0,
@@ -46,29 +72,38 @@ export function collide(pos: Float32Array, vel: Float32Array, i: number, c: Coll
     vel[o] = nx * vn2 + tx * c.fr; vel[o + 1] = ny * vn2 + ty * c.fr; vel[o + 2] = nz * vn2 + tz * c.fr;
     return true;
   }
-  const S = BOX_SCRATCH, q = 0, h = 3, ctr = 6;
-  S[0] = qx; S[1] = qy; S[2] = qz; S[3] = c.hx; S[4] = c.hy; S[5] = c.hz; S[6] = c.cx; S[7] = c.cy; S[8] = c.cz;
-  if (!c.inside) {
-    if (Math.abs(qx) >= c.hx || Math.abs(qy) >= c.hy || Math.abs(qz) >= c.hz) return false;
-    // push out through the nearest face
-    let a = 0, best = S[h] - Math.abs(S[q]);
-    for (let k = 1; k < 3; k++) { const e = S[h + k] - Math.abs(S[q + k]); if (e < best) { best = e; a = k; } }
-    const sg = S[q + a] < 0 ? -1 : 1;
-    pos[o + a] = S[ctr + a] + sg * S[h + a];
-    if (vel[o + a] * sg < 0) vel[o + a] *= -c.bounce;
-    for (let k = 0; k < 3; k++) if (k !== a) vel[o + k] *= c.fr;
-    return true;
-  }
+  // box: work in its local frame (rotate by the inverse orientation), then rotate the result back
+  const S = BOX_SCRATCH, h = 3, lv = 6; // S[0..2] local position, S[3..5] half-extents, S[6..8] local velocity
+  qrot(-c.ox, -c.oy, -c.oz, c.ow, qx, qy, qz); S[0] = QV[0]; S[1] = QV[1]; S[2] = QV[2];
+  S[3] = c.hx; S[4] = c.hy; S[5] = c.hz;
   let hit = 0; // bitmask of axes that hit a wall
-  for (let k = 0; k < 3; k++) {
-    if (Math.abs(S[q + k]) <= S[h + k]) continue;
-    const sg = S[q + k] < 0 ? -1 : 1;
-    pos[o + k] = S[ctr + k] + sg * S[h + k];
-    if (vel[o + k] * sg > 0) vel[o + k] *= -c.bounce;
-    hit |= 1 << k;
+  if (!c.inside) {
+    if (Math.abs(S[0]) >= c.hx || Math.abs(S[1]) >= c.hy || Math.abs(S[2]) >= c.hz) return false;
+    qrot(-c.ox, -c.oy, -c.oz, c.ow, vel[o], vel[o + 1], vel[o + 2]); S[6] = QV[0]; S[7] = QV[1]; S[8] = QV[2];
+    // push out through the nearest face
+    let a = 0, best = S[h] - Math.abs(S[0]);
+    for (let k = 1; k < 3; k++) { const e = S[h + k] - Math.abs(S[k]); if (e < best) { best = e; a = k; } }
+    const sg = S[a] < 0 ? -1 : 1;
+    S[a] = sg * S[h + a];
+    if (S[lv + a] * sg < 0) S[lv + a] *= -c.bounce;
+    hit = 7 & ~(1 << a); // friction on the two tangential axes
+    for (let k = 0; k < 3; k++) if (hit & (1 << k)) S[lv + k] *= c.fr;
+  } else {
+    for (let k = 0; k < 3; k++) if (Math.abs(S[k]) > S[h + k]) hit |= 1 << k;
+    if (!hit) return false;
+    qrot(-c.ox, -c.oy, -c.oz, c.ow, vel[o], vel[o + 1], vel[o + 2]); S[6] = QV[0]; S[7] = QV[1]; S[8] = QV[2];
+    for (let k = 0; k < 3; k++) {
+      if (hit & (1 << k)) {
+        const sg = S[k] < 0 ? -1 : 1;
+        S[k] = sg * S[h + k];
+        if (S[lv + k] * sg > 0) S[lv + k] *= -c.bounce;
+      } else S[lv + k] *= c.fr;
+    }
   }
-  if (!hit) return false;
-  for (let k = 0; k < 3; k++) if (!(hit & (1 << k))) vel[o + k] *= c.fr;
+  qrot(c.ox, c.oy, c.oz, c.ow, S[0], S[1], S[2]);
+  pos[o] = c.cx + QV[0]; pos[o + 1] = c.cy + QV[1]; pos[o + 2] = c.cz + QV[2];
+  qrot(c.ox, c.oy, c.oz, c.ow, S[6], S[7], S[8]);
+  vel[o] = QV[0]; vel[o + 1] = QV[1]; vel[o + 2] = QV[2];
   return true;
 }
 

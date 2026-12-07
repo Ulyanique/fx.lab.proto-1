@@ -79,13 +79,15 @@ uniform int uModCount;
 uniform int uModType[${MAXM}];
 uniform vec4 uModA[${MAXM}];
 uniform vec4 uModB[${MAXM}];
+uniform vec4 uModC[${MAXM}]; // collider orientation (quaternion)
 layout(location = 0) out vec4 oPos;   // xyz position, w age
 layout(location = 1) out vec4 oVel;   // xyz velocity, w life (<0 = dead)
 layout(location = 2) out vec4 oAttr;  // size0, rotation, temperature, seed
 ${PERLIN_GLSL}
 const float TAU = 6.28318530718;
-// Collider response — mirror of collide() in sim.ts. a = (center, bounce), b = (half-extents | radius, friction factor)
-bool collide(int f, vec4 a, vec4 b, inout vec3 pos, inout vec3 vel) {
+vec3 qrot(vec4 q, vec3 v) { vec3 t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
+// Collider response — mirror of collide() in sim.ts. a = (center, bounce), b = (half-extents | radius, friction factor), o = orientation
+bool collide(int f, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3 vel) {
   bool box = (f & 1) != 0, inside = (f & 2) != 0;
   vec3 q = pos - a.xyz;
   float bounce = a.w, fr = b.w;
@@ -100,26 +102,34 @@ bool collide(int f, vec4 a, vec4 b, inout vec3 pos, inout vec3 vel) {
     vel = n * (vn < 0.0 ? -vn * bounce : vn) + t * fr;
     return true;
   }
+  // box: local frame
+  vec4 oi = vec4(-o.xyz, o.w);
+  q = qrot(oi, q);
   vec3 h = b.xyz, aq = abs(q), sg = vec3(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0, q.z < 0.0 ? -1.0 : 1.0);
+  vec3 lv;
   if (!inside) {
     if (aq.x >= h.x || aq.y >= h.y || aq.z >= h.z) return false;
+    lv = qrot(oi, vel);
     vec3 e = h - aq;
     int ax = 0; float best = e.x;
     if (e.y < best) { best = e.y; ax = 1; }
     if (e.z < best) { ax = 2; }
-    pos[ax] = a.xyz[ax] + sg[ax] * h[ax];
-    if (vel[ax] * sg[ax] < 0.0) vel[ax] *= -bounce;
-    for (int k = 0; k < 3; k++) if (k != ax) vel[k] *= fr;
-    return true;
+    q[ax] = sg[ax] * h[ax];
+    if (lv[ax] * sg[ax] < 0.0) lv[ax] *= -bounce;
+    for (int k = 0; k < 3; k++) if (k != ax) lv[k] *= fr;
+  } else {
+    bvec3 hit = greaterThan(aq, h);
+    if (!any(hit)) return false;
+    lv = qrot(oi, vel);
+    for (int k = 0; k < 3; k++) {
+      if (hit[k]) {
+        q[k] = sg[k] * h[k];
+        if (lv[k] * sg[k] > 0.0) lv[k] *= -bounce;
+      } else lv[k] *= fr;
+    }
   }
-  bvec3 hit = greaterThan(aq, h);
-  if (!any(hit)) return false;
-  for (int k = 0; k < 3; k++) {
-    if (hit[k]) {
-      pos[k] = a.xyz[k] + sg[k] * h[k];
-      if (vel[k] * sg[k] > 0.0) vel[k] *= -bounce;
-    } else vel[k] *= fr;
-  }
+  pos = a.xyz + qrot(o, q);
+  vel = qrot(o, lv);
   return true;
 }
 uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
@@ -226,7 +236,7 @@ void main() {
       }
     } else if (uModType[m] >= ${COLLIDER} && life > 0.0) {
       int f = uModType[m] - ${COLLIDER};
-      if (collide(f, uModA[m], uModB[m], pos, vel) && (f & 4) != 0) life = -1.0;
+      if (collide(f, uModA[m], uModB[m], uModC[m], pos, vel) && (f & 4) != 0) life = -1.0;
     }
   }
   if (age >= life) life = -1.0;
@@ -386,6 +396,7 @@ export class GpuSim {
         uModType: u(new Array(MAXM).fill(0)),
         uModA: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
         uModB: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
+        uModC: u(Array.from({ length: MAXM }, () => new THREE.Vector4(0, 0, 0, 1))),
       },
       depthTest: false,
       depthWrite: false,
@@ -475,6 +486,7 @@ export class GpuSim {
     u.uSpin.value = N('spin'); u.uRandRot.value = N('randRot');
 
     const types = u.uModType.value as number[], A = u.uModA.value as THREE.Vector4[], B = u.uModB.value as THREE.Vector4[];
+    const Cq = u.uModC.value as THREE.Vector4[];
     let m = 0;
     for (let k = 1; k < this.spec.chain.length && m < MAXM; k++) {
       const { id, type } = this.spec.chain[k];
@@ -501,6 +513,7 @@ export class GpuSim {
           types[m] = COLLIDER + (c.box ? 1 : 0) + (c.inside ? 2 : 0) + (c.kill ? 4 : 0);
           A[m].set(c.cx, c.cy, c.cz, c.bounce);
           B[m].set(c.hx, c.hy, c.hz, c.fr);
+          Cq[m].set(c.ox, c.oy, c.oz, c.ow);
           break;
         }
       }
