@@ -15,7 +15,14 @@ export function ease(i: Interp, s: number): number {
   }
 }
 
-export interface Key { t: number; v: number; i?: Interp }
+/**
+ * `ti` / `to`: manual incoming / outgoing slope (value per second) for smooth segments — Bézier-style handles.
+ * Absent = automatic monotone tangent. Equal values = aligned handles; different = broken.
+ */
+export interface Key { t: number; v: number; i?: Interp; ti?: number; to?: number }
+
+/** Largest slope magnitude kept (value per second). */
+export const MAX_SLOPE = 1e6;
 
 /** Keys closer than this (seconds) are the same key. */
 export const KEY_EPS = 1e-3;
@@ -60,11 +67,23 @@ export function sampleCurve(keys: Key[], t: number): number {
     case 'linear': return a.v + (b.v - a.v) * s;
     case 'ease-in': case 'ease-out': case 'ease-in-out': return a.v + (b.v - a.v) * ease(a.i!, s);
     default: {
-      const m0 = tangent(keys, k) * h, m1 = tangent(keys, k + 1) * h;
+      const m0 = (a.to ?? tangent(keys, k)) * h, m1 = (b.ti ?? tangent(keys, k + 1)) * h;
       const s2 = s * s, s3 = s2 * s;
       return (2 * s3 - 3 * s2 + 1) * a.v + (s3 - 2 * s2 + s) * m0 + (-2 * s3 + 3 * s2) * b.v + (s3 - s2) * m1;
     }
   }
+}
+
+/** Effective in/out slopes at key k (manual handles or the automatic tangent). */
+export function keySlopes(keys: Key[], k: number): { ti: number; to: number; manual: boolean } {
+  const auto = tangent(keys, k), key = keys[k];
+  return { ti: key.ti ?? auto, to: key.to ?? auto, manual: key.ti !== undefined || key.to !== undefined };
+}
+
+/** Does key k show an in / out handle? (only where the adjacent segment is smooth) */
+export function handlesOf(keys: Key[], k: number): { in: boolean; out: boolean } {
+  const smooth = (j: number) => (keys[j]?.i ?? 'smooth') === 'smooth';
+  return { in: k > 0 && smooth(k - 1), out: k < keys.length - 1 && smooth(k) };
 }
 
 /** Index of the key at time t (within KEY_EPS), or −1. */
@@ -108,7 +127,12 @@ export function sanitizeKeys(raw: unknown, min?: number, max?: number): Key[] | 
     if (min !== undefined) v = Math.max(min, v);
     if (max !== undefined) v = Math.min(max, v);
     const i = (k as Key).i;
-    out.push(INTERPS.includes(i as Interp) && i !== 'smooth' ? { t, v, i } : { t, v });
+    const key: Key = INTERPS.includes(i as Interp) && i !== 'smooth' ? { t, v, i } : { t, v };
+    for (const f of ['ti', 'to'] as const) {
+      const s = Number((k as Key)[f]);
+      if ((k as Key)[f] !== undefined && Number.isFinite(s)) key[f] = Math.max(-MAX_SLOPE, Math.min(MAX_SLOPE, s));
+    }
+    out.push(key);
   }
   out.sort((a, b) => a.t - b.t);
   const dedup: Key[] = [];

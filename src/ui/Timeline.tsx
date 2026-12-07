@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { INTERPS, MAX_KEY_TIME, copyKeys, moveKeys, pasteKeys, sampleCurve, type Interp, type Key, type KeyClip } from '../engine/anim';
+import { INTERPS, MAX_KEY_TIME, MAX_SLOPE, copyKeys, sanitizeKeys, handlesOf, keySlopes, moveKeys, pasteKeys, sampleCurve, type Interp, type Key, type KeyClip } from '../engine/anim';
 import { DEFS } from '../engine/defs';
 import { runtime } from '../engine/stage';
 import type { GNode, ParamDef } from '../engine/types';
@@ -21,17 +21,24 @@ const LS_CLIP = 'fxlab.keyclip';
 function readClip(): KeyClip | null {
   try {
     const c = JSON.parse(localStorage.getItem(LS_CLIP) || 'null');
-    return c && Array.isArray(c.keys) && c.keys.length ? c : null;
+    const keys = (c && Array.isArray(c.keys) && sanitizeKeys(c.keys)) || [];
+    return keys.length ? { keys } : null;
   } catch { return null; }
 }
 function writeClip(c: KeyClip) {
   try { localStorage.setItem(LS_CLIP, JSON.stringify(c)); } catch { /* quota: ignore */ }
 }
 
-/** Value range shown for a curve: the keys' span plus padding (keys never overshoot with monotone tangents). */
-function rangeOf(keys: Key[], p: ParamDef): [number, number] {
+/** Value range shown for a curve: keys and the sampled curve (manual tangents can overshoot), plus padding. */
+function rangeOf(keys: Key[], p: ParamDef, dur = 0): [number, number] {
   let mn = Infinity, mx = -Infinity;
   for (const k of keys) { mn = Math.min(mn, k.v); mx = Math.max(mx, k.v); }
+  if (keys.some((k) => k.ti !== undefined || k.to !== undefined)) {
+    const t1 = Math.max(dur, keys[keys.length - 1].t);
+    for (let j = 0; j <= 160; j++) { const v = sampleCurve(keys, (j / 160) * t1); mn = Math.min(mn, v); mx = Math.max(mx, v); }
+    if (p.min !== undefined) mn = Math.max(mn, Math.min(p.min, ...keys.map((k) => k.v)));
+    if (p.max !== undefined) mx = Math.min(mx, Math.max(p.max, ...keys.map((k) => k.v)));
+  }
   const span = mx - mn;
   if (span < 1e-9) {
     const d = Math.max(Math.abs(mx) * 0.25, (p.step ?? 0.01) * 10, 0.1);
@@ -92,8 +99,9 @@ export function Timeline() {
   }, [open]);
   const { w, h } = size;
   const drag = useRef<{ i: number; x0: number; y0: number; moved: boolean; range: [number, number]; orig: Key[]; sel: Set<number> } | null>(null);
+  const hdrag = useRef<{ i: number; side: 'in' | 'out'; moved: boolean; range: [number, number]; broken: boolean } | null>(null);
   const [box2, setBox2] = useState<{ x0: number; y0: number; x1: number; y1: number; base: number[] } | null>(null);
-  const range = drag.current?.range ?? (active ? rangeOf(active.keys, active.p) : [0, 1] as [number, number]);
+  const range = drag.current?.range ?? hdrag.current?.range ?? (active ? rangeOf(active.keys, active.p, dur) : [0, 1] as [number, number]);
   const X = (t: number) => PX + (t / dur) * (w - 2 * PX);
   const T = (x: number) => ((x - PX) / Math.max(1, w - 2 * PX)) * dur;
   const Y = (v: number) => RULER + PY + (1 - (v - range[0]) / (range[1] - range[0])) * (h - RULER - 2 * PY);
@@ -203,12 +211,55 @@ export function Timeline() {
     setSel(next);
     if (!next.includes(i) || !active) return; // shift-click deselected it: nothing to drag
     const { x, y } = local(e);
-    drag.current = { i, x0: x, y0: y, moved: false, range: rangeOf(active.keys, active.p), orig: active.keys, sel: new Set(next) };
+    drag.current = { i, x0: x, y0: y, moved: false, range, orig: active.keys, sel: new Set(next) };
     box.current!.setPointerCapture(e.pointerId);
   };
+  // ----- tangent handles -----
+  const HANDLE = 34; // px
+  /** Screen position of key k's in/out handle for slope s: a fixed-length segment in that direction. */
+  const handlePos = (k: Key, s: number, side: 'in' | 'out') => {
+    const sx = (w - 2 * PX) / dur, sy = (h - RULER - 2 * PY) / (range[1] - range[0]);
+    const dx = sx, dy = -sy * s, l = Math.hypot(dx, dy) || 1, d = side === 'out' ? 1 : -1;
+    return { x: X(k.t) + (dx / l) * HANDLE * d, y: Y(k.v) + (dy / l) * HANDLE * d };
+  };
+  const onHandleDown = (e: React.PointerEvent, i: number, side: 'in' | 'out') => {
+    e.stopPropagation();
+    box.current?.focus();
+    if (!active) return;
+    const k = active.keys[i];
+    hdrag.current = { i, side, moved: false, range, broken: e.altKey || (k.ti !== undefined && k.to !== undefined && k.ti !== k.to) };
+    box.current!.setPointerCapture(e.pointerId);
+  };
+  const resetTangents = (i: number) => {
+    if (!active) return;
+    const keys = liveKeys(active.node.id, active.p.key);
+    if (!keys?.[i] || (keys[i].ti === undefined && keys[i].to === undefined)) return;
+    snapshot();
+    setAnim(active.node.id, active.p.key, keys.map((k, j) => { if (j !== i) return k; const { ti: _a, to: _b, ...rest } = k; return rest; }));
+  };
+
   const onMove = (e: React.PointerEvent) => {
     const { x, y } = local(e);
     if (scrubbing.current) { scrub(T(x)); return; }
+    const hd = hdrag.current;
+    if (hd && active) {
+      if (!hd.moved) { hd.moved = true; snapshot(); }
+      const keys = liveKeys(active.node.id, active.p.key);
+      const k = keys?.[hd.i];
+      if (!keys || !k) return;
+      // slope from the key to the pointer, which stays on the handle's side of the key
+      const eps = dur * 1e-3;
+      let dt = T(x) - k.t;
+      dt = hd.side === 'out' ? Math.max(eps, dt) : Math.min(-eps, dt);
+      const sl = Math.max(-MAX_SLOPE, Math.min(MAX_SLOPE, (V(y) - k.v) / dt));
+      const auto = keySlopes(keys, hd.i);
+      const patch: Partial<Key> = hd.broken || e.altKey
+        ? (hd.side === 'out' ? { to: sl, ti: k.ti ?? auto.ti } : { ti: sl, to: k.to ?? auto.to })
+        : { ti: sl, to: sl };
+      if (e.altKey) hd.broken = true;
+      editKey(hd.i, patch);
+      return;
+    }
     if (box2) {
       const b = { ...box2, x1: x, y1: y };
       setBox2(b);
@@ -236,7 +287,7 @@ export function Timeline() {
       if (Math.hypot(box2.x1 - box2.x0, box2.y1 - box2.y0) < 3 && !box2.base.length) setSel([]);
       setBox2(null);
     }
-    if (drag.current) { drag.current = null; setSize((s) => ({ ...s })); } // re-fit the value range
+    if (drag.current || hdrag.current) { drag.current = null; hdrag.current = null; setSize((s) => ({ ...s })); } // re-fit the value range
   };
   const onDouble = (e: React.MouseEvent) => {
     if (!active) return;
@@ -293,6 +344,9 @@ export function Timeline() {
                   const v = parseFloat(e.currentTarget.value.replace(',', '.'));
                   if (Number.isFinite(v) && clampV(active.p, v) !== selKey.v) { snapshot(); editKey(sel[0], { v: clampV(active.p, v) }); }
                 }} /></label>
+              {(selKey.ti !== undefined || selKey.to !== undefined) && (
+                <button title="Reset the tangent handles to automatic (smooth, no overshoot)" onClick={() => resetTangents(sel[0])}>auto ⟲</button>
+              )}
             </>) : <span className="fx-tl-count">{sel.length} keys</span>}
             <select title="Interpolation from the selected key(s) to the next key" value={selInterp} onChange={(e) => {
               const i = e.target.value as Interp;
@@ -311,7 +365,7 @@ export function Timeline() {
           </span>
         )}
         <span className="flex-1" />
-        {open && !sel.length && <span className="fx-tl-hint" title={'Double-click: add a key · drag keys: move them (⇧ value only, ⌥ no snapping)\nClick / ⇧-click / drag a box: select keys · Ctrl/⌘+A: all · Esc: none · ⌫: delete\nCtrl/⌘+C / X / V: copy / cut / paste keys at the playhead (onto any curve, any tab)\nK: key at playhead · ←/→: jump between keys · drag the ruler: scrub'}>dbl-click add · drag · ⌘C/⌘V · K</span>}
+        {open && !sel.length && <span className="fx-tl-hint" title={'Double-click: add a key · drag keys: move them (⇧ value only, ⌥ no snapping)\nClick / ⇧-click / drag a box: select keys · Ctrl/⌘+A: all · Esc: none · ⌫: delete\nCtrl/⌘+C / X / V: copy / cut / paste keys at the playhead (onto any curve, any tab)\nSelected keys show tangent handles on smooth segments: drag to shape the curve (⌥ breaks them), double-click to reset\nK: key at playhead · ←/→: jump between keys · drag the ruler: scrub'}>dbl-click add · drag · ⌘C/⌘V · K</span>}
       </div>
       {open && (
         <div className="fx-tl-body">
@@ -346,6 +400,23 @@ export function Timeline() {
                   <text x={4} y={RULER + PY + 3} className="fx-tl-range">{(range[1]).toFixed(dec)}</text>
                   <text x={4} y={h - PY + 3} className="fx-tl-range">{(range[0]).toFixed(dec)}</text>
                   <path d={curve} className="fx-tl-path" />
+                  {sel.length <= 12 && sel.map((i) => {
+                    const k = active.keys[i], hs = handlesOf(active.keys, i), sl = keySlopes(active.keys, i);
+                    return (['in', 'out'] as const).filter((side) => hs[side]).map((side) => {
+                      const p = handlePos(k, side === 'in' ? sl.ti : sl.to, side);
+                      const manual = (side === 'in' ? k.ti : k.to) !== undefined;
+                      return (
+                        <g key={'h' + i + side}>
+                          <line x1={X(k.t)} y1={Y(k.v)} x2={p.x} y2={p.y} className="fx-tl-hline" />
+                          <circle cx={p.x} cy={p.y} r={3.5} className={'fx-tl-handle' + (manual ? ' manual' : '')}
+                            onPointerDown={(e) => onHandleDown(e, i, side)}
+                            onDoubleClick={(e) => { e.stopPropagation(); resetTangents(i); }}>
+                            <title>Drag: set the tangent (⌥ breaks the handles) · double-click: back to automatic</title>
+                          </circle>
+                        </g>
+                      );
+                    });
+                  })}
                   {active.keys.map((k, i) => (
                     <rect key={i} x={X(k.t) - 4} y={Y(k.v) - 4} width={8} height={8}
                       transform={`rotate(45 ${X(k.t)} ${Y(k.v)})`}

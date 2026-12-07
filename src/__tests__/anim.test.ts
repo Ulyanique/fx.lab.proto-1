@@ -162,3 +162,36 @@ describe('easing and multi-key editing', () => {
     expect(sanitizeKeys([{ t: 0, v: 1, i: 'ease-out' }, { t: 1, v: 2, i: 'bogus' }])).toEqual([{ t: 0, v: 1, i: 'ease-out' }, { t: 1, v: 2 }]);
   });
 });
+
+describe('tangent handles', () => {
+  it('manual slopes shape smooth segments; auto stays monotone', async () => {
+    const { keySlopes, handlesOf } = await import('../engine/anim');
+    const auto = [{ t: 0, v: 0 }, { t: 1, v: 1 }];
+    const steep = [{ t: 0, v: 0, ti: 10, to: 10 }, { t: 1, v: 1 }];
+    expect(sampleCurve(auto, 0.1)).toBeCloseTo(0.028, 3);
+    expect(sampleCurve(steep, 0.1)).toBeCloseTo(0.838, 3);
+    expect(sampleCurve(steep, 1)).toBe(1); // still hits the key
+    const over = [{ t: 0, v: 0, to: 20 }, { t: 1, v: 1 }];
+    expect(Math.max(...Array.from({ length: 50 }, (_, i) => sampleCurve(over, i / 50)))).toBeGreaterThan(1); // may overshoot
+    expect(keySlopes(steep, 0)).toEqual({ ti: 10, to: 10, manual: true });
+    expect(keySlopes(auto, 0)).toEqual({ ti: 0, to: 0, manual: false });
+    const mixed = [{ t: 0, v: 0, i: 'linear' as const }, { t: 1, v: 1 }, { t: 2, v: 0 }];
+    expect(handlesOf(mixed, 1)).toEqual({ in: false, out: true }); // linear segment before it
+    expect(handlesOf(mixed, 0)).toEqual({ in: false, out: false });
+  });
+
+  it('the evaluator clamps an overshooting curve to the param range', () => {
+    const g = normalizeGraph(clone(PRESETS.Campfire));
+    const e = g.nodes.find((n) => n.type === 'emitter')!;
+    e.anim = { rate: [{ t: 0, v: 0, to: -5000 }, { t: 1, v: 10 }] };
+    const ev = new Evaluator();
+    ev.setGraph(g);
+    ev.frame(0.2);
+    expect(sampleCurve(e.anim.rate, 0.2)).toBeLessThan(0);
+    expect(ev.num(e.id, 'rate')).toBe(0); // Rate min is 0
+  });
+
+  it('import keeps finite tangents (clamped) and drops junk', () => {
+    expect(sanitizeKeys([{ t: 0, v: 1, ti: 2, to: 'x' }, { t: 1, v: 2, to: 1e12 }])).toEqual([{ t: 0, v: 1, ti: 2 }, { t: 1, v: 2, to: 1e6 }]);
+  });
+});

@@ -204,3 +204,10 @@ button { font: inherit; cursor: pointer; }
 
 .fx-tl-box { fill: rgba(255, 138, 61, .08); stroke: #ff8a3d; stroke-width: 1; stroke-dasharray: 3 2; pointer-events: none; }
 .fx-tl-count { color: #ffb37a; padding: 0 6px; }
+
+.fx-tl-hline { stroke: #6b6b6b; stroke-width: 1; pointer-events: none; }
+.fx-tl-handle { fill: #0b0b0b; stroke: #9a9a9a; stroke-width: 1.2; cursor: grab; }
+.fx-tl-handle.manual { stroke: #ffb37a; fill: #3a210f; }
+.fx-tl-handle:hover { stroke: #fff; }
+.fx-tl-key button { height: 18px; padding: 0 6px; margin-left: 4px; border: 1px solid #2a2a2a; color: #aaa; font-size: 10px; }
+.fx-tl-key button:hover { color: #fff; border-color: #555; }

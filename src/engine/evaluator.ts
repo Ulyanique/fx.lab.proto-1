@@ -47,10 +47,27 @@ export class Evaluator {
   num(id: string, key: string): number {
     const from = this.inLink.get(id + '|' + key);
     if (from) return this.value(from);
-    const keys = this.byId.get(id)?.anim?.[key];
-    if (keys && keys.length) return sampleCurve(keys, this.t);
+    const n = this.byId.get(id);
+    const keys = n?.anim?.[key];
+    if (n && keys && keys.length) {
+      // manual tangents can overshoot the keys: keep the value inside the param's range
+      const [lo, hi] = this.range(n.type, key);
+      return Math.max(lo, Math.min(hi, sampleCurve(keys, this.t)));
+    }
     const v = this.param(id, key);
     return typeof v === 'number' ? v : Number(v) || 0;
+  }
+
+  private ranges = new Map<string, [number, number]>();
+  private range(type: string, key: string): [number, number] {
+    const k = type + '|' + key;
+    let r = this.ranges.get(k);
+    if (!r) {
+      const p = DEFS[type]?.params.find((q) => q.key === key);
+      r = [p?.min ?? -Infinity, p?.max ?? Infinity];
+      this.ranges.set(k, r);
+    }
+    return r;
   }
 
   str(id: string, key: string): string {
