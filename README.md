@@ -43,7 +43,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Save to library | `SAVE` or `Ctrl/⌘+S` (stored in `localStorage`) |
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
 | Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
-| Collider | *Modifier › Collider*: a sphere or box that particles bounce off (`Keep: Outside`) or stay inside (`Keep: Inside`, a container), with Bounce, Friction and Kill On Hit. Boxes can be rotated (Rot X/Y/Z, Euler XYZ). Position, size and rotation can be wired or keyframed. It's drawn in the scene (`Display`: Solid / Wire / Hidden) and works the same on CPU and GPU. See the *Spark Shower* preset |
+| Collider | *Modifier › Collider*: a sphere, box or **mesh** that particles bounce off (`Keep: Outside`) or stay inside (`Keep: Inside`, a container), with Bounce, Friction and Kill On Hit. Boxes and meshes can be rotated (Rot X/Y/Z, Euler XYZ). See [Mesh colliders](#mesh-colliders). Position, size and rotation can be wired or keyframed. It's drawn in the scene (`Display`: Solid / Wire / Hidden) and works the same on CPU and GPU. See the *Spark Shower* and *Molten Knot* presets |
 | Snapshot | `PNG` in the viewport |
 | Standalone HTML | `HTML` in the top bar: one `.html` file with the player and this effect inside (~670 KB). It opens straight from disk with no server, so you can send it to anyone |
 | GPU particles | Emitter › Simulation = `GPU`: the layer is simulated on the graphics card, up to ~1M particles (`GPU Count`). `Density ×` multiplies Rate and Burst, so an effect tuned on the CPU can be scaled up as is. The node shows `· GPU`. Where float render targets aren't available it shows `· GPU→CPU` and runs on the CPU instead |
@@ -63,6 +63,19 @@ Any number param that has a socket (Rate, Speed, Strength, Size, Intensity…) c
 - A wire into the param's socket wins over its curve. Keys are saved with the effect (`anim` in `*.fx.json`) and work in the standalone HTML and the player.
 
 Effects can be exported and imported as `*.fx.json` files, or edited as raw JSON with the **JSON** button. Imported data is checked and repaired: unknown nodes, invalid links and out-of-range values are dropped or clamped, and the graph always has exactly one Output node.
+
+### Mesh colliders
+
+Set a Collider's `Shape` to **Mesh** and pick a built-in shape (Torus Knot, Torus, Rock). You can also press **⤒** to import an `.obj`, `.stl`, `.glb` or self-contained `.gltf` file.
+
+- **Import.** All meshes in the file are merged with their transforms. The result is centered and scaled so its largest dimension is 1, which makes `Size` the mesh's size in world units. Vertices are welded, and meshes over 20k triangles are simplified by vertex clustering.
+- **Storage.** The mesh is stored inside the effect (`graph.meshes`: quantized 16-bit vertices + indices, base64). It travels with JSON export, HTML export, the library and node copy/paste. Importing the same file twice reuses one entry, and meshes no Collider uses are dropped on load.
+- **Collision.** The mesh is baked into a signed distance field (`SDF Res` 32/48/64 per axis; the knot at 64³ takes ~0.15 s), cached per thread and shared by every Collider using it.
+  - The bake computes exact distances near the surface and propagates them to the rest of the grid. Inside vs outside is decided by ray parity along x, y and z with a 2-of-3 vote, so a small hole doesn't flip the sign.
+  - A particle that penetrates is moved back onto the surface along the SDF gradient. Its normal velocity is reflected with Bounce, and its tangential velocity is damped by Friction, as with the sphere.
+  - `Keep: Inside` turns a closed mesh into a container.
+- **CPU and GPU.** The CPU solver samples the field with the same trilinear math as the GPU shader, which reads it from a float 3D texture (one z-slab per mesh) with `texelFetch`. Both paths give the same result.
+- **Limitations.** Each particle is treated as a point. Mesh features thinner than about one SDF cell (`Size × 1.2 / Res`), or particles moving more than that per sub-step, can pass through. Open (non-watertight) meshes work best with Keep: Outside.
 
 ## Player (embedding effects)
 
@@ -119,6 +132,7 @@ src/
     shaders.ts    particle + film-grain GLSL (attribute-fed and texture-fed vertex variants)
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
+    meshsdf.ts    collider meshes: storage, built-ins, SDF bake + sampling
   player/         embeddable player: FxPlayer + <fx-player> (lib build: vite.player.config.ts)
   ui/             node editor, viewport, timeline, param controls, presets menu (+ thumbnail renderer), layout
   utils/          zip writer, standalone HTML export

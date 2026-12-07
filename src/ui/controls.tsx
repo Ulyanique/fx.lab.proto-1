@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
 import type { ParamDef, RampStop } from '../engine/types';
+import { BUILTIN_MESHES, isBuiltinMesh } from '../engine/meshsdf';
+import { MESH_ACCEPT } from './meshImport';
 
 const decimals = (step: number) => Math.min(4, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
 
@@ -187,6 +189,35 @@ export function RampField({ def, stops, onChange, onStart }: { def: ParamDef; st
           >×</button>
         </div>
       )}
+    </div>
+  );
+}
+
+/** Collider mesh picker: built-ins + meshes imported into this effect, and an import button. */
+export function MeshField({ def, value, meshes, onChange, onStart, onImport }: {
+  def: ParamDef; value: string; meshes: { id: string; name: string }[];
+  onChange: (v: string) => void; onStart: () => void; onImport: (f: File) => void;
+}) {
+  const file = useRef<HTMLInputElement>(null);
+  const known = isBuiltinMesh(value) || meshes.some((m) => m.id === value);
+  return (
+    <div className="fx-row" onPointerDown={(e) => e.stopPropagation()}>
+      <span className="fx-lbl">{def.label}</span>
+      <span className="fx-meshrow">
+        <select className="fx-sel" value={value} onChange={(e) => { onStart(); onChange(e.target.value); }} title="Collision mesh">
+          <optgroup label="Built-in">
+            {Object.entries(BUILTIN_MESHES).map(([k, n]) => <option key={k} value={k}>{n}</option>)}
+          </optgroup>
+          {meshes.length > 0 && (
+            <optgroup label="Imported">
+              {meshes.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </optgroup>
+          )}
+          {!known && <option value={value}>(missing)</option>}
+        </select>
+        <button className="fx-meshbtn" title="Import a mesh (.obj, .stl, .glb, .gltf) — simplified to 20k triangles" onClick={() => file.current?.click()}>⤒</button>
+        <input ref={file} type="file" accept={MESH_ACCEPT} hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onImport(f); }} />
+      </span>
     </div>
   );
 }

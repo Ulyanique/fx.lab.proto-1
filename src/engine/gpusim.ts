@@ -4,6 +4,7 @@ import { SHAPES } from './defs';
 import type { Evaluator } from './evaluator';
 import { GpuEmitter, texSide } from './gpuemit';
 import { colliderOf } from './sim';
+import { SDF_G, type Sdf } from './meshsdf';
 import { perlin, perm, seedKey } from './noise';
 import { GPU_MAX_PARTICLES, MAX_SUBSTEP, type LayerSpec } from './simcore';
 const MAXM = 8;
@@ -11,7 +12,7 @@ const MAXM = 8;
 const MOD_TYPE: Record<string, number> = {
   force: 1, drag: 2, turbulence: 3, buoyancy: 4, vortex: 5, pointforce: 6, wind: 7, ground: 8, collider: 9,
 };
-/** collider uniform type = COLLIDER + (box ? 1 : 0) + (inside ? 2 : 0) + (kill ? 4 : 0) → 9…16 */
+/** collider uniform type = COLLIDER + (box ? 1 : 0) + (inside ? 2 : 0) + (kill ? 4 : 0) + (mesh ? 8 : 0) → 9…24 */
 const COLLIDER = 9;
 
 /** True if this renderer can run GPU particle layers (needs float colour attachments, WebGL2). */
@@ -66,6 +67,8 @@ const SIM_FRAG = /* glsl */ `
 precision highp float;
 precision highp int;
 precision highp sampler2D;
+precision highp sampler3D;
+uniform sampler3D tSdf; // mesh collider SDFs, stacked along z (see GpuSim.syncSdf)
 uniform sampler2D tPos, tVel, tAttr;
 uniform int uTexW, uCap, uSpawnStart, uSpawnCount, uSpawnRate;
 uniform uint uSerial, uSeed;
@@ -129,6 +132,51 @@ bool collide(int f, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3 vel) {
     }
   }
   pos = a.xyz + qrot(o, q);
+  vel = qrot(o, lv);
+  return true;
+}
+// Mesh SDF — mirror of sdfAt() in meshsdf.ts: trilinear in the res³ slab starting at z0, extended outside the grid.
+const float SDF_G = ${SDF_G.toFixed(6)};
+float sdfAt(vec3 p, int res, int z0) {
+  vec3 c = clamp(p, -SDF_G, SDF_G);
+  float extra = length(p - c);
+  float h = 2.0 * SDF_G / float(res - 1);
+  vec3 u = (c + SDF_G) / h;
+  ivec3 i = min(ivec3(floor(u)), ivec3(res - 2));
+  vec3 f = u - vec3(i);
+  i.z += z0;
+  float d000 = texelFetch(tSdf, i, 0).r, d100 = texelFetch(tSdf, i + ivec3(1, 0, 0), 0).r;
+  float d010 = texelFetch(tSdf, i + ivec3(0, 1, 0), 0).r, d110 = texelFetch(tSdf, i + ivec3(1, 1, 0), 0).r;
+  float d001 = texelFetch(tSdf, i + ivec3(0, 0, 1), 0).r, d101 = texelFetch(tSdf, i + ivec3(1, 0, 1), 0).r;
+  float d011 = texelFetch(tSdf, i + ivec3(0, 1, 1), 0).r, d111 = texelFetch(tSdf, i + ivec3(1, 1, 1), 0).r;
+  float c00 = d000 + (d100 - d000) * f.x, c10 = d010 + (d110 - d010) * f.x;
+  float c01 = d001 + (d101 - d001) * f.x, c11 = d011 + (d111 - d011) * f.x;
+  float c0 = c00 + (c10 - c00) * f.y, c1 = c01 + (c11 - c01) * f.y;
+  return c0 + (c1 - c0) * f.z + extra;
+}
+// Mesh collider — mirror of collideMesh() in sim.ts. a = (center, bounce), b = (size, res, z0, friction factor), o = orientation
+bool collideMesh(bool inside, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3 vel) {
+  float s = b.x, bounce = a.w, fr = b.w;
+  int res = int(b.y + 0.5), z0 = int(b.z + 0.5);
+  if (!(s > 0.0) || res < 4) return false;
+  vec4 oi = vec4(-o.xyz, o.w);
+  vec3 q = qrot(oi, pos - a.xyz) / s;
+  float d = sdfAt(q, res, z0) * s;
+  if (inside ? d <= 0.0 : d >= 0.0) return false;
+  float e = SDF_G / float(res - 1);
+  vec3 g = vec3(
+    sdfAt(q + vec3(e, 0.0, 0.0), res, z0) - sdfAt(q - vec3(e, 0.0, 0.0), res, z0),
+    sdfAt(q + vec3(0.0, e, 0.0), res, z0) - sdfAt(q - vec3(0.0, e, 0.0), res, z0),
+    sdfAt(q + vec3(0.0, 0.0, e), res, z0) - sdfAt(q - vec3(0.0, 0.0, e), res, z0));
+  float gl = length(g);
+  vec3 n = gl > 1e-12 ? g / gl : vec3(0.0, 1.0, 0.0);
+  q -= n * (d / s);
+  if (inside) n = -n;
+  vec3 lv = qrot(oi, vel);
+  float vn = dot(lv, n);
+  vec3 t = lv - n * vn;
+  lv = n * (vn < 0.0 ? -vn * bounce : vn) + t * fr;
+  pos = a.xyz + qrot(o, q * s);
   vel = qrot(o, lv);
   return true;
 }
@@ -236,7 +284,9 @@ void main() {
       }
     } else if (uModType[m] >= ${COLLIDER} && life > 0.0) {
       int f = uModType[m] - ${COLLIDER};
-      if (collide(f, uModA[m], uModB[m], uModC[m], pos, vel) && (f & 4) != 0) life = -1.0;
+      bool hit = (f & 8) != 0 ? collideMesh((f & 2) != 0, uModA[m], uModB[m], uModC[m], pos, vel)
+                              : collide(f, uModA[m], uModB[m], uModC[m], pos, vel);
+      if (hit && (f & 4) != 0) life = -1.0;
     }
   }
   if (age >= life) life = -1.0;
@@ -355,6 +405,19 @@ function permTexture() {
   return permTex;
 }
 
+let emptySdf: THREE.Data3DTexture | null = null;
+/** 1×1×1 placeholder so the sampler always has a valid 3D texture bound. */
+function emptySdfTexture() {
+  if (!emptySdf) {
+    emptySdf = new THREE.Data3DTexture(new Float32Array([1]), 1, 1, 1);
+    emptySdf.format = THREE.RedFormat; emptySdf.type = THREE.FloatType;
+    emptySdf.minFilter = emptySdf.magFilter = THREE.NearestFilter;
+    emptySdf.generateMipmaps = false; emptySdf.unpackAlignment = 1;
+    emptySdf.needsUpdate = true;
+  }
+  return emptySdf;
+}
+
 /** GPU particle state + solver for one layer. Rendering reads the current textures. */
 export class GpuSim {
   readonly side: number;
@@ -386,7 +449,7 @@ export class GpuSim {
       vertexShader: SIM_VERT,
       fragmentShader: SIM_FRAG,
       uniforms: {
-        tPos: u(null), tVel: u(null), tAttr: u(null), tPerm: u(permTexture()),
+        tPos: u(null), tVel: u(null), tAttr: u(null), tPerm: u(permTexture()), tSdf: u(emptySdfTexture()),
         uTexW: u(this.side), uCap: u(this.cap), uSpawnStart: u(0), uSpawnCount: u(0), uSpawnRate: u(0),
         uSerial: u(0), uSeed: u(seedKey(spec.seed)), uDt: u(0), uTime: u(0),
         uShape: u(1), uRadial: u(0), uEPos: u(new THREE.Vector3()),
@@ -487,6 +550,7 @@ export class GpuSim {
 
     const types = u.uModType.value as number[], A = u.uModA.value as THREE.Vector4[], B = u.uModB.value as THREE.Vector4[];
     const Cq = u.uModC.value as THREE.Vector4[];
+    const sdfs: Sdf[] = [], slot: (Sdf | null)[] = new Array(MAXM).fill(null);
     let m = 0;
     for (let k = 1; k < this.spec.chain.length && m < MAXM; k++) {
       const { id, type } = this.spec.chain[k];
@@ -510,9 +574,13 @@ export class GpuSim {
         case 'ground': A[m].set(M('height'), M('bounce'), M('friction'), ev.param(id, 'kill') ? 1 : 0); break;
         case 'collider': {
           const c = colliderOf(ev, id, dt);
-          types[m] = COLLIDER + (c.box ? 1 : 0) + (c.inside ? 2 : 0) + (c.kill ? 4 : 0);
+          types[m] = COLLIDER + (c.box ? 1 : 0) + (c.inside ? 2 : 0) + (c.kill ? 4 : 0) + (c.mesh ? 8 : 0);
           A[m].set(c.cx, c.cy, c.cz, c.bounce);
-          B[m].set(c.hx, c.hy, c.hz, c.fr);
+          if (c.mesh) {
+            // res 0 = missing mesh → the shader skips it
+            if (c.sdf) { if (!sdfs.includes(c.sdf)) sdfs.push(c.sdf); slot[m] = c.sdf; B[m].set(c.hx, c.sdf.res, 0, c.fr); }
+            else B[m].set(c.hx, 0, 0, c.fr);
+          } else B[m].set(c.hx, c.hy, c.hz, c.fr);
           Cq[m].set(c.ox, c.oy, c.oz, c.ow);
           break;
         }
@@ -520,6 +588,10 @@ export class GpuSim {
       m++;
     }
     u.uModCount.value = m;
+    if (sdfs.length || this.sdfList.length) {
+      const z0 = this.syncSdf(sdfs);
+      for (let k = 0; k < m; k++) if (slot[k]) B[k].z = z0.get(slot[k]!)!;
+    }
 
     const src = this.rt[this.cur], dst = this.rt[1 - this.cur];
     u.tPos.value = src.textures[0]; u.tVel.value = src.textures[1]; u.tAttr.value = src.textures[2];
@@ -530,6 +602,41 @@ export class GpuSim {
     this.cur = 1 - this.cur;
   }
 
+  private sdfList: Sdf[] = [];
+  private sdfZ = new Map<Sdf, number>();
+  private sdfTex: THREE.Data3DTexture | null = null;
+  /**
+   * Keep the SDF atlas in sync with the mesh colliders of this step: every SDF gets a z-slab of a
+   * maxRes × maxRes × Σres float texture (rebuilt only when the set changes). Returns slab offsets.
+   */
+  private syncSdf(want: Sdf[]): Map<Sdf, number> {
+    const same = want.length === this.sdfList.length && want.every((x) => this.sdfList.includes(x));
+    if (same) return this.sdfZ;
+    this.sdfTex?.dispose();
+    this.sdfTex = null;
+    this.sdfList = want.slice();
+    this.sdfZ = new Map();
+    const u = this.mat.uniforms;
+    if (!want.length) { u.tSdf.value = emptySdfTexture(); return this.sdfZ; }
+    const W = Math.max(...want.map((x) => x.res)), D = want.reduce((a, x) => a + x.res, 0);
+    const data = new Float32Array(W * W * D);
+    let z0 = 0;
+    for (const sd of want) {
+      const R = sd.res;
+      for (let z = 0; z < R; z++) for (let y = 0; y < R; y++) data.set(sd.data.subarray(R * (y + R * z), R * (y + R * z) + R), W * (y + W * (z + z0)));
+      this.sdfZ.set(sd, z0);
+      z0 += R;
+    }
+    const t = new THREE.Data3DTexture(data, W, W, D);
+    t.format = THREE.RedFormat; t.type = THREE.FloatType;
+    t.minFilter = t.magFilter = THREE.NearestFilter;
+    t.generateMipmaps = false; t.unpackAlignment = 1;
+    t.needsUpdate = true;
+    this.sdfTex = t;
+    u.tSdf.value = t;
+    return this.sdfZ;
+  }
+
   /** Size-over-life uniform for the render shader: (enabled, start, end, curve). Last Size node wins, like the CPU path. */
   sizeOverLife(ev: Evaluator, out: THREE.Vector4) {
     out.set(0, 1, 1, 1);
@@ -537,6 +644,7 @@ export class GpuSim {
   }
 
   dispose() {
+    this.sdfTex?.dispose();
     this.counter.dispose();
     this.rt.forEach((t) => t.dispose());
     this.mat.dispose();

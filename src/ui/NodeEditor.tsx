@@ -4,7 +4,9 @@ import { runtime } from '../engine/stage';
 import { probeGpuSim } from '../engine/gpuemit';
 import type { GNode, PortType, RampStop } from '../engine/types';
 import { useStore } from '../store';
-import { BoolField, ColorField, NumField, RampField, SelectField } from './controls';
+import { useShallow } from 'zustand/react/shallow';
+import { BoolField, ColorField, MeshField, NumField, RampField, SelectField } from './controls';
+import { importMeshFile } from './meshImport';
 import { AnimNum } from './AnimField';
 import { CAT_COLOR, HEAD, TYPE_COLOR, W, graphBounds, layoutNode, nodesInFrames, type Layout } from './layout';
 import { FrameView } from './Frames';
@@ -99,6 +101,8 @@ const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outL
   const def = DEFS[node.type];
   const { setParam, snapshot, toggleCollapse } = useStore.getState();
   const sub = subtitle(node);
+  const meshList = useStore(useShallow((s) => (node.type === 'collider' ? Object.entries(s.graph.meshes ?? {}).map(([id, m]) => id + '\u0000' + m.name) : [])))
+    .map((x) => { const [id, name] = x.split('\u0000'); return { id, name }; });
   return (
     <div className={'fx-node' + (selected ? ' sel' : '')} style={{ left: node.x, top: node.y, width: W, height: lay.h }}>
       <div className="fx-head" onPointerDown={(e) => onHeadDown(e, node.id)} onDoubleClick={() => toggleCollapse(node.id)}>
@@ -134,6 +138,8 @@ const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outL
             return <ColorField key={p.key} def={p} value={String(v)} onStart={start} onChange={(x) => setParam(node.id, p.key, x)} />;
           case 'ramp':
             return <RampField key={p.key} def={p} stops={v as RampStop[]} onStart={start} onChange={(x) => setParam(node.id, p.key, x)} />;
+          case 'mesh':
+            return <MeshField key={p.key} def={p} value={String(v)} meshes={meshList} onStart={start} onChange={(x) => setParam(node.id, p.key, x)} onImport={(f) => importInto(node.id, f)} />;
         }
       })}
       {def.in && <Sock nodeId={node.id} port="in" dir="in" type={def.in.type} x={0} y={lay.sock.in.y} onDown={onSockDown} linked={linkedPorts.has('in')} />}
@@ -146,6 +152,16 @@ const NodeView = memo(function NodeView({ node, lay, selected, linkedPorts, outL
     </div>
   );
 });
+
+/** Import a mesh file into a Collider (errors are reported, never thrown into React). */
+async function importInto(nodeId: string, f: File) {
+  try {
+    const asset = await importMeshFile(f);
+    useStore.getState().useMesh(nodeId, asset);
+  } catch (e) {
+    alert('Could not import ' + f.name + ': ' + (e instanceof Error ? e.message : String(e)));
+  }
+}
 
 function AddMenu({ x, y, onPick, onClose }: { x: number; y: number; onPick: (type: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('');

@@ -4,6 +4,7 @@ import { W as NODE_W, layoutNode } from './ui/layout';
 import { PRESETS, clone } from './engine/presets';
 import type { GFrame, GLink, GNode, Graph, ParamValue } from './engine/types';
 import type { Key } from './engine/anim';
+import { meshId, usedMeshes, type MeshAsset } from './engine/meshsdf';
 
 const LS_GRAPH = 'fxlab.graph.v1';
 const LS_LIB = 'fxlab.library.v1';
@@ -77,14 +78,19 @@ const popHistory = (stack: Graph[], cur: Graph): [Graph | undefined, Graph[]] =>
 export const hasHistory = (stack: Graph[], cur: Graph) => stack.some((g) => g !== cur);
 
 /** A detached piece of a graph: nodes plus the links between them. */
-export interface Fragment { nodes: GNode[]; links: GLink[] }
+export interface Fragment { nodes: GNode[]; links: GLink[]; meshes?: Record<string, MeshAsset> }
 
 /** Selected nodes (minus singletons like Output) and only the links internal to them. */
 export function extractFragment(g: Graph, ids: string[]): Fragment {
   const want = new Set(ids);
   const nodes = g.nodes.filter((n) => want.has(n.id) && !SINGLETON_TYPES.has(n.type));
   const keep = new Set(nodes.map((n) => n.id));
-  return { nodes: clone(nodes), links: clone(g.links.filter((l) => keep.has(l.from) && keep.has(l.to))) };
+  const frag: Fragment = { nodes: clone(nodes), links: clone(g.links.filter((l) => keep.has(l.from) && keep.has(l.to))) };
+  // imported meshes travel with the Colliders that use them (pasting into another effect / tab)
+  const meshes: Record<string, MeshAsset> = {};
+  for (const k of usedMeshes({ nodes })) if (g.meshes?.[k]) meshes[k] = g.meshes[k];
+  if (Object.keys(meshes).length) frag.meshes = meshes;
+  return frag;
 }
 
 /** Sanitize an untrusted fragment (e.g. from localStorage) through the same rules as graph import. */
@@ -92,7 +98,7 @@ function sanitizeFragment(f: unknown): Fragment {
   const g = normalizeGraph(f);
   const nodes = g.nodes.filter((n) => !SINGLETON_TYPES.has(n.type));
   const ids = new Set(nodes.map((n) => n.id));
-  return { nodes, links: g.links.filter((l) => ids.has(l.from) && ids.has(l.to)) };
+  return { nodes, links: g.links.filter((l) => ids.has(l.from) && ids.has(l.to)), meshes: g.meshes };
 }
 
 /** Re-id a fragment, translate it and append it to the graph. */
@@ -106,7 +112,11 @@ function insertFragment(g: Graph, f: Fragment, dx: number, dy: number): { graph:
   const links = f.links
     .filter((l) => map.has(l.from) && map.has(l.to))
     .map((l) => ({ ...l, id: uid(), from: map.get(l.from)!, to: map.get(l.to)! }));
-  return { graph: { ...g, nodes: [...g.nodes, ...nodes], links: [...g.links, ...links] }, selected: nodes.map((n) => n.id) };
+  const graph: Graph = { ...g, nodes: [...g.nodes, ...nodes], links: [...g.links, ...links] };
+  // mesh ids are content-unique, so an id already present holds the same mesh
+  const add = Object.entries(f.meshes ?? {}).filter(([k]) => !g.meshes?.[k]);
+  if (add.length) graph.meshes = { ...g.meshes, ...Object.fromEntries(add) };
+  return { graph, selected: nodes.map((n) => n.id) };
 }
 
 /** In-memory clipboard (mirrored to localStorage so it survives reloads and works across tabs). */
@@ -160,6 +170,8 @@ interface Store {
   paste: (at?: { x: number; y: number }) => string[];
   moveNodes: (ids: string[], dx: number, dy: number) => void;
   setParam: (id: string, key: string, v: ParamValue) => void;
+  /** Add an imported mesh to the graph and point a Collider at it (one undo step). */
+  useMesh: (nodeId: string, asset: MeshAsset) => void;
   /** Replace a param's keyframes (null/empty removes the animation). No snapshot — call snapshot() first. */
   setAnim: (id: string, key: string, keys: Key[] | null) => void;
   /** Ask the viewport to jump to time t (re-simulates from 0). */
@@ -315,6 +327,17 @@ export const useStore = create<Store>((set, get) => ({
     set((s) => ({
       graph: { ...s.graph, nodes: s.graph.nodes.map((n) => (n.id === id ? { ...n, params: { ...n.params, [key]: v } } : n)) },
     })),
+  useMesh: (nodeId, asset) => {
+    const id = meshId(asset);
+    get().snapshot();
+    set((s) => ({
+      graph: {
+        ...s.graph,
+        meshes: s.graph.meshes?.[id] ? s.graph.meshes : { ...s.graph.meshes, [id]: asset },
+        nodes: s.graph.nodes.map((n) => (n.id === nodeId ? { ...n, params: { ...n.params, shape: 'Mesh', mesh: id } } : n)),
+      },
+    }));
+  },
   setAnim: (id, key, keys) =>
     set((s) => ({
       graph: {

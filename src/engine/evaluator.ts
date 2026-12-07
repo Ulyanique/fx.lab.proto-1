@@ -1,6 +1,7 @@
 import { DEFS, defaultParams } from './defs';
 import { perlin } from './noise';
 import { sampleCurve } from './anim';
+import { meshSdf, type Sdf } from './meshsdf';
 import type { GNode, Graph, ParamValue } from './types';
 
 /** Evaluates node parameters (incl. values wired into param sockets) at the current time. */
@@ -68,6 +69,11 @@ export class Evaluator {
       this.ranges.set(k, r);
     }
     return r;
+  }
+
+  /** Baked SDF of a Collider's mesh (cached per thread), or null if its mesh is missing. */
+  sdf(id: string): Sdf | null {
+    return meshSdf(this.graph, this.str(id, 'mesh'), parseInt(this.str(id, 'res'), 10) || 48);
   }
 
   str(id: string, key: string): string {

@@ -1,18 +1,21 @@
 import { CURL, ParticleRng, curl, perlin, seedKey } from './noise';
 import type { Evaluator } from './evaluator';
+import { sdfAt, sdfNormal, type Sdf } from './meshsdf';
 
 export interface ChainItem { id: string; type: string }
 
 const TAU = Math.PI * 2;
 
-/** Collider node, resolved for one step. Sphere radius is `hx`; box half-extents are hx/hy/hz. */
+/** Collider node, resolved for one step. Sphere radius is `hx`; box half-extents are hx/hy/hz; mesh size is `hx`. */
 export interface Collider {
   box: boolean; inside: boolean; kill: boolean;
+  /** shape = Mesh: `sdf` is the baked SDF of the normalized mesh (null if the mesh is missing) */
+  mesh?: boolean; sdf?: Sdf | null;
   cx: number; cy: number; cz: number; hx: number; hy: number; hz: number;
   bounce: number;
   /** tangential velocity factor after a hit: 1 − friction·min(1, 8·dt) (same as Ground) */
   fr: number;
-  /** box orientation as a unit quaternion (Euler XYZ like three.js); identity for spheres */
+  /** box/mesh orientation as a unit quaternion (Euler XYZ like three.js); identity for spheres */
   ox: number; oy: number; oz: number; ow: number;
 }
 
@@ -40,13 +43,14 @@ function qrot(qx: number, qy: number, qz: number, qw: number, x: number, y: numb
 
 export function colliderOf(ev: Evaluator, id: string, dt: number): Collider {
   const M = (k: string) => ev.num(id, k);
-  const box = ev.str(id, 'shape') === 'Box';
-  const [ox, oy, oz, ow] = box ? quatXYZ(M('rx'), M('ry'), M('rz')) : [0, 0, 0, 1];
+  const shape = ev.str(id, 'shape'), box = shape === 'Box', mesh = shape === 'Mesh';
+  const [ox, oy, oz, ow] = box || mesh ? quatXYZ(M('rx'), M('ry'), M('rz')) : [0, 0, 0, 1];
   return {
     ox, oy, oz, ow,
     box, inside: ev.str(id, 'mode') === 'Inside', kill: !!ev.param(id, 'kill'),
+    mesh, sdf: mesh ? ev.sdf(id) : null,
     cx: M('px'), cy: M('py'), cz: M('pz'),
-    hx: box ? M('sx') / 2 : M('radius'), hy: box ? M('sy') / 2 : 0, hz: box ? M('sz') / 2 : 0,
+    hx: box ? M('sx') / 2 : mesh ? M('size') : M('radius'), hy: box ? M('sy') / 2 : 0, hz: box ? M('sz') / 2 : 0,
     bounce: M('bounce'), fr: 1 - M('friction') * Math.min(1, dt * 8),
   };
 }
@@ -59,6 +63,7 @@ const BOX_SCRATCH = new Float64Array(9);
 export function collide(pos: Float32Array, vel: Float32Array, i: number, c: Collider): boolean {
   const o = i * 3;
   const qx = pos[o] - c.cx, qy = pos[o + 1] - c.cy, qz = pos[o + 2] - c.cz;
+  if (c.mesh) return c.sdf ? collideMesh(pos, vel, o, qx, qy, qz, c, c.sdf) : false; // missing mesh: no-op
   if (!c.box) {
     const r = c.hx, l = Math.hypot(qx, qy, qz);
     if (c.inside ? l <= r : l >= r) return false;
@@ -103,6 +108,36 @@ export function collide(pos: Float32Array, vel: Float32Array, i: number, c: Coll
   qrot(c.ox, c.oy, c.oz, c.ow, S[0], S[1], S[2]);
   pos[o] = c.cx + QV[0]; pos[o + 1] = c.cy + QV[1]; pos[o + 2] = c.cz + QV[2];
   qrot(c.ox, c.oy, c.oz, c.ow, S[6], S[7], S[8]);
+  vel[o] = QV[0]; vel[o + 1] = QV[1]; vel[o + 2] = QV[2];
+  return true;
+}
+
+const MN = new Float64Array(3);
+/**
+ * Mesh collider: the particle in normalized mesh space is q = R⁻¹(p − c) / size; d = size · sdf(q).
+ * Penetrating (d < 0 outside-mode, d > 0 inside-mode) → project onto the surface along the SDF gradient
+ * and reflect the normal velocity like the sphere. Mirrored by `collideMesh` in gpusim.ts.
+ */
+function collideMesh(pos: Float32Array, vel: Float32Array, o: number, qx: number, qy: number, qz: number, c: Collider, sdf: Sdf): boolean {
+  const s = c.hx;
+  if (!(s > 0)) return false;
+  qrot(-c.ox, -c.oy, -c.oz, c.ow, qx, qy, qz);
+  let lx = QV[0] / s, ly = QV[1] / s, lz = QV[2] / s;
+  const d = sdfAt(sdf, lx, ly, lz) * s;
+  if (c.inside ? d <= 0 : d >= 0) return false;
+  sdfNormal(sdf, lx, ly, lz, MN);
+  let nx = MN[0], ny = MN[1], nz = MN[2];
+  lx -= (nx * d) / s; ly -= (ny * d) / s; lz -= (nz * d) / s;
+  if (c.inside) { nx = -nx; ny = -ny; nz = -nz; } // normal points to the allowed side
+  qrot(-c.ox, -c.oy, -c.oz, c.ow, vel[o], vel[o + 1], vel[o + 2]);
+  const vx = QV[0], vy = QV[1], vz = QV[2];
+  const vn = vx * nx + vy * ny + vz * nz;
+  const tx = vx - nx * vn, ty = vy - ny * vn, tz = vz - nz * vn;
+  const vn2 = vn < 0 ? -vn * c.bounce : vn;
+  const wx = nx * vn2 + tx * c.fr, wy = ny * vn2 + ty * c.fr, wz = nz * vn2 + tz * c.fr;
+  qrot(c.ox, c.oy, c.oz, c.ow, lx * s, ly * s, lz * s);
+  pos[o] = c.cx + QV[0]; pos[o + 1] = c.cy + QV[1]; pos[o + 2] = c.cz + QV[2];
+  qrot(c.ox, c.oy, c.oz, c.ow, wx, wy, wz);
   vel[o] = QV[0]; vel[o + 1] = QV[1]; vel[o + 2] = QV[2];
   return true;
 }

@@ -1,4 +1,5 @@
 import { sanitizeKeys, type Key } from './anim';
+import { SDF_RES, isBuiltinMesh, sanitizeMesh, type MeshAsset } from './meshsdf';
 import type { GFrame, GLink, GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
 
 type Extra = Partial<ParamDef>;
@@ -84,16 +85,19 @@ const list: NodeDef[] = [
     params: [F('height', 'Height', 0, -2, 10), F('bounce', 'Bounce', 0.4, 0, 1), F('friction', 'Friction', 0.3, 0, 1), B('kill', 'Kill On Hit', false)] },
   { type: 'collider', title: 'Collider', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
     params: [
-      S('shape', 'Shape', ['Sphere', 'Box'], 'Sphere', { socket: false }),
+      S('shape', 'Shape', ['Sphere', 'Box', 'Mesh'], 'Sphere', { socket: false }),
+      { key: 'mesh', label: 'Mesh', type: 'mesh', def: '@knot', when: { key: 'shape', in: ['Mesh'] } },
       S('mode', 'Keep', ['Outside', 'Inside'], 'Outside', { socket: false }),
       F('px', 'Pos X', 0, -20, 20), F('py', 'Pos Y', 1, -2, 20), F('pz', 'Pos Z', 0, -20, 20),
       F('radius', 'Radius', 0.6, 0.01, 20, 0.01, { when: { key: 'shape', in: ['Sphere'] } }),
       F('sx', 'Width', 1, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Box'] } }),
       F('sy', 'Height', 1, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Box'] } }),
       F('sz', 'Depth', 1, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Box'] } }),
-      F('rx', 'Rot X °', 0, -180, 180, 1, { when: { key: 'shape', in: ['Box'] } }),
-      F('ry', 'Rot Y °', 0, -180, 180, 1, { when: { key: 'shape', in: ['Box'] } }),
-      F('rz', 'Rot Z °', 0, -180, 180, 1, { when: { key: 'shape', in: ['Box'] } }),
+      F('size', 'Size', 2, 0.01, 40, 0.01, { when: { key: 'shape', in: ['Mesh'] } }),
+      F('rx', 'Rot X °', 0, -180, 180, 1, { when: { key: 'shape', in: ['Box', 'Mesh'] } }),
+      F('ry', 'Rot Y °', 0, -180, 180, 1, { when: { key: 'shape', in: ['Box', 'Mesh'] } }),
+      F('rz', 'Rot Z °', 0, -180, 180, 1, { when: { key: 'shape', in: ['Box', 'Mesh'] } }),
+      S('res', 'SDF Res', SDF_RES, '48', { socket: false, when: { key: 'shape', in: ['Mesh'] } }),
       F('bounce', 'Bounce', 0.4, 0, 1), F('friction', 'Friction', 0.3, 0, 1), B('kill', 'Kill On Hit', false),
       S('display', 'Display', ['Solid', 'Wire', 'Hidden'], 'Solid', { socket: false }),
       C('color', 'Color', '#77716b', { when: { key: 'display', in: ['Solid', 'Wire'] } }),
@@ -205,6 +209,8 @@ function sanitizeParam(p: ParamDef, v: unknown): ParamValue {
       return typeof v === 'boolean' ? v : p.def;
     case 'color':
       return typeof v === 'string' && HEX.test(v) ? v.toLowerCase() : p.def;
+    case 'mesh':
+      return typeof v === 'string' && v.length > 0 && v.length <= 64 ? v : p.def;
     case 'ramp': {
       const def = (p.def as RampStop[]).map((s) => ({ ...s }));
       if (!Array.isArray(v)) return def;
@@ -313,5 +319,16 @@ export function normalizeGraph(g: any): Graph {
   }
   const out: Graph = { version: 1, name: typeof g?.name === 'string' ? g.name : 'Untitled', nodes, links };
   if (frames.length) out.frames = frames;
+  // keep only valid meshes that a Collider actually uses; a Collider pointing at a missing one falls back to the default
+  const meshes: Record<string, MeshAsset> = {};
+  const rawMeshes = g?.meshes && typeof g.meshes === 'object' ? g.meshes : {};
+  for (const n of nodes) {
+    if (n.type !== 'collider') continue;
+    const k = n.params.mesh as string;
+    if (isBuiltinMesh(k) || Object.prototype.hasOwnProperty.call(meshes, k)) continue;
+    const m = Object.prototype.hasOwnProperty.call(rawMeshes, k) ? sanitizeMesh(rawMeshes[k]) : null;
+    if (m) meshes[k] = m; else n.params.mesh = '@knot';
+  }
+  if (Object.keys(meshes).length) out.meshes = meshes;
   return out;
 }

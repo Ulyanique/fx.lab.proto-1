@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { meshData, meshKey } from './meshsdf';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -712,14 +713,16 @@ export class Stage {
         this.colliders.set(n.id, m);
         this.scene.add(m);
       }
-      const box = ev.str(n.id, 'shape') === 'Box';
-      m.geometry = box ? this.colliderGeo.Box : display === 'Wire' ? this.colliderGeo.SphereWire : this.colliderGeo.Sphere;
+      const shape = ev.str(n.id, 'shape'), box = shape === 'Box', mesh = shape === 'Mesh';
+      const mg = mesh ? this.meshGeometry(ev.str(n.id, 'mesh')) : null;
+      m.visible = !mesh || !!mg;
+      m.geometry = mg ?? (box ? this.colliderGeo.Box : display === 'Wire' ? this.colliderGeo.SphereWire : this.colliderGeo.Sphere);
       m.position.set(ev.num(n.id, 'px'), ev.num(n.id, 'py'), ev.num(n.id, 'pz'));
       const D = Math.PI / 180;
-      if (box) m.rotation.set(ev.num(n.id, 'rx') * D, ev.num(n.id, 'ry') * D, ev.num(n.id, 'rz') * D);
+      if (box || mesh) m.rotation.set(ev.num(n.id, 'rx') * D, ev.num(n.id, 'ry') * D, ev.num(n.id, 'rz') * D);
       else m.rotation.set(0, 0, 0);
       if (box) m.scale.set(ev.num(n.id, 'sx'), ev.num(n.id, 'sy'), ev.num(n.id, 'sz'));
-      else m.scale.setScalar(ev.num(n.id, 'radius'));
+      else m.scale.setScalar(ev.num(n.id, mesh ? 'size' : 'radius'));
       const mat = m.material, wire = display === 'Wire';
       // a container (Keep Inside) is drawn from the inside: back faces only, so the particles stay visible
       const side = ev.str(n.id, 'mode') === 'Inside' && !wire ? THREE.BackSide : THREE.FrontSide;
@@ -737,6 +740,30 @@ export class Stage {
       m.material.dispose();
       this.colliders.delete(id);
     }
+  }
+
+  /** Display geometry for a Collider mesh (normalized; cached by content), or null if it's missing. */
+  private meshGeos = new Map<string, THREE.BufferGeometry>();
+  private meshGeometry(key: string): THREE.BufferGeometry | null {
+    const ck = meshKey(this.ev.graph, key);
+    if (!ck) return null;
+    let g = this.meshGeos.get(ck);
+    if (!g) {
+      const d = meshData(this.ev.graph, key);
+      if (!d) return null;
+      g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(d.pos, 3));
+      g.setIndex(new THREE.BufferAttribute(d.idx, 1));
+      g.computeVertexNormals();
+      this.meshGeos.set(ck, g);
+      // drop geometries no Collider uses any more (keeps memory bounded while switching meshes)
+      if (this.meshGeos.size > 8) {
+        const used = new Set<string>();
+        for (const n of this.ev.graph.nodes) if (n.type === 'collider') { const k = meshKey(this.ev.graph, this.ev.str(n.id, 'mesh')); if (k) used.add(k); }
+        for (const [k, geo] of this.meshGeos) if (!used.has(k)) { geo.dispose(); this.meshGeos.delete(k); }
+      }
+    }
+    return g;
   }
 
   /** Evaluate params at the current time and render one frame. */
@@ -903,6 +930,7 @@ export class Stage {
     this.layers.forEach((l) => l.dispose());
     this.colliders.forEach((m) => m.material.dispose());
     Object.values(this.colliderGeo).forEach((g) => g.dispose());
+    this.meshGeos.forEach((g) => g.dispose());
     this.controls.dispose();
     this.composer.dispose();
     this.renderer.dispose();

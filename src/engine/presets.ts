@@ -314,6 +314,26 @@ const shower = build('Spark Shower',
   { loop: 0, exposure: 1.05, bloom: 0.55, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.08, sun: 0.15, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
 );
 
+// sparks pouring over a slowly turning built-in mesh collider (signed distance field, same on CPU and GPU)
+const knot = build('Molten Knot',
+  [
+    { y: 0, items: [
+      ['ke', 'emitter', { shape: 'Disc', size: 0.22, py: 3.6, rate: 900, life: 2.2, lifeVar: 0.3, speed: 0.6, speedVar: 0.5, spread: 14, psize: 0.02, psizeVar: 0.5, temp: 1, tempVar: 0.2, cooling: 0.8, max: 4000, seed: 11 }],
+      ['kf', 'force', { fx: 0, fy: -9.8, fz: 0 }],
+      ['kd', 'drag', { amount: 0.12 }],
+      ['kc', 'collider', { shape: 'Mesh', mesh: '@knot', size: 2.3, py: 1.3, rx: 62, bounce: 0.3, friction: 0.15, color: '#5f5a55' }],
+      ['kg', 'ground', { height: 0, bounce: 0.25, friction: 0.5 }],
+      ['kr', 'render', sparkRender({ intensity: 5, stretch: 0.05, fadeOut: 0.45 })],
+    ] },
+  ],
+  [
+    { id: 'kt', type: 'time', x: 690, y: 120, params: { speed: 10, offset: 0 } },
+    { id: 'L1', type: 'light', x: 460, y: 160, params: { px: 0, py: 3.2, pz: 0.6, color: '#ff8a3a', intensity: 60 } },
+  ],
+  [['kt', 'kc', 'ry']],
+  { loop: 0, exposure: 1.05, bloom: 0.55, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.1, sun: 0.25, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
+);
+
 export const PRESETS: Record<string, Graph> = {
   Campfire: campfire,
   Explosion: explosion,
@@ -322,6 +342,7 @@ export const PRESETS: Record<string, Graph> = {
   'Dust Impact': dust,
   'Plasma Vortex': vortex,
   'Spark Shower': shower,
+  'Molten Knot': knot,
 };
 
 export const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));
