@@ -321,6 +321,8 @@ export interface StageOptions {
   powerPreference?: WebGLPowerPreference;
   /** offscreen still renderer (thumbnails): no render loop, no worker, no resize tracking, doesn't touch `runtime` */
   still?: boolean;
+  /** draw editor guides such as Separation domains (default true; never in offline renders, PNGs, recordings or stills) */
+  helpers?: boolean;
 }
 
 export class Stage {
@@ -354,6 +356,11 @@ export class Stage {
   /** visible Collider nodes (display ≠ Hidden), by node id */
   private colliders = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>>();
   private colliderGeo = { Sphere: new THREE.SphereGeometry(1, 48, 24), SphereWire: new THREE.SphereGeometry(1, 20, 10), Box: new THREE.BoxGeometry(1, 1, 1) };
+  /** Separation domain guides, by node id */
+  private domains = new Map<string, THREE.LineSegments>();
+  private domainGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
+  private domainMat = new THREE.LineBasicMaterial({ color: '#6fb6ff', transparent: true, opacity: 0.5, depthWrite: false });
+  private helpers: boolean;
   private groundMat: THREE.MeshStandardMaterial;
   private groundKind = '';
   private groundTex = new Map<string, THREE.CanvasTexture>();
@@ -371,6 +378,7 @@ export class Stage {
   constructor(private container: HTMLElement, opts: StageOptions = {}) {
     const w = container.clientWidth || 800, h = container.clientHeight || 600;
     this.still = !!opts.still;
+    this.helpers = opts.helpers ?? true;
     this.rt = opts.still ? makeRuntime() : runtime;
     this.sim = new SimClient(!opts.still);
     if (opts.still) this.active = false;
@@ -603,8 +611,12 @@ export class Stage {
   }
 
   capture(): string {
+    const shown = [...this.domains.values()].filter((b) => b.visible);
+    shown.forEach((b) => { b.visible = false; });
     this.composer.render();
-    return this.renderer.domElement.toDataURL('image/png');
+    const url = this.renderer.domElement.toDataURL('image/png');
+    shown.forEach((b) => { b.visible = true; });
+    return url;
   }
 
   /** Mirror the simulation's layer set with GPU meshes (same compile rules → same ids/sigs). */
@@ -709,6 +721,7 @@ export class Stage {
       }
     }
     this.syncColliders();
+    this.syncDomains();
     this.film.uniforms.uGrain.value = this.O('grain');
     this.film.uniforms.uVig.value = this.O('vignette');
     this.film.uniforms.uAb.value = this.O('aberration');
@@ -756,6 +769,25 @@ export class Stage {
       m.material.dispose();
       this.colliders.delete(id);
     }
+  }
+
+  /** Separation domains as wire boxes — an editor guide only (hidden in renders, captures and recordings). */
+  private syncDomains() {
+    const ev = this.ev, on = this.helpers && !this.still && !this.offline && !this.rec, seen = new Set<string>();
+    if (on) for (const n of ev.graph.nodes) {
+      if (n.type !== 'separate' || !ev.param(n.id, 'show')) continue;
+      seen.add(n.id);
+      let b = this.domains.get(n.id);
+      if (!b) {
+        b = new THREE.LineSegments(this.domainGeo, this.domainMat);
+        b.renderOrder = 1;
+        this.domains.set(n.id, b);
+        this.scene.add(b);
+      }
+      b.position.set(ev.num(n.id, 'px'), ev.num(n.id, 'py'), ev.num(n.id, 'pz'));
+      b.scale.setScalar(Math.max(0.01, ev.num(n.id, 'size')));
+    }
+    for (const [id, b] of this.domains) if (!seen.has(id)) { this.scene.remove(b); this.domains.delete(id); }
   }
 
   /** Display geometry for a Collider mesh (normalized; cached by content), or null if it's missing. */
@@ -948,6 +980,8 @@ export class Stage {
     this.ro.disconnect();
     this.layers.forEach((l) => l.dispose());
     this.colliders.forEach((m) => m.material.dispose());
+    this.domainGeo.dispose();
+    this.domainMat.dispose();
     Object.values(this.colliderGeo).forEach((g) => g.dispose());
     this.meshGeos.forEach((g) => g.dispose());
     this.controls.dispose();

@@ -1,3 +1,4 @@
+import { separate, separationOf, splatGrid } from './sepgrid';
 import { CURL, ParticleRng, curl, perlin, seedKey } from './noise';
 import type { Evaluator } from './evaluator';
 import { SDF_G, sdfAt, sdfNormal, type Sdf } from './meshsdf';
@@ -259,6 +260,8 @@ export class ParticleSystem {
   private serial = 0;
   private key: number;
   private prng = new ParticleRng();
+  /** Separation grid (res³ × 4), allocated on first use */
+  private grid: Float32Array | null = null;
 
   constructor(public cap: number, seed: number) {
     this.pos = new Float32Array(cap * 3);
@@ -305,6 +308,15 @@ export class ParticleSystem {
     const temp = N('temp'), tempVar = N('tempVar');
     const spin = N('spin'), randRot = N('randRot');
     const cosSpread = Math.cos(Math.min(spread, Math.PI));
+
+    // ---- separation grid: from the state at the start of the step, before emission (like the GPU) ----
+    const sep = separationOf(ev, chain);
+    if (sep) {
+      const len = sep.res ** 3 * 4;
+      if (!this.grid || this.grid.length !== len) this.grid = new Float32Array(len);
+      splatGrid(this.grid, sep, this.pos, this.vel, this.n);
+    }
+    let sepDone = false;
 
     // Draw order must match the GPU spawn code in gpusim.ts exactly.
     const spawn = (jitter: number) => {
@@ -432,6 +444,12 @@ export class ParticleSystem {
             const k = (st * f) / d;
             vel[i * 3] += dx * k; vel[i * 3 + 1] += dy * k; vel[i * 3 + 2] += dz * k;
           }
+          break;
+        }
+        case 'separate': {
+          if (!sep || sepDone) break; // only the first Separation node acts
+          sepDone = true;
+          for (let i = 0; i < n; i++) separate(this.grid!, sep, pos, vel, i, dt);
           break;
         }
         case 'wind': {

@@ -1,4 +1,5 @@
 import { sanitizeKeys, type Key } from './anim';
+import { SEP_RES } from './sepgrid';
 import { SDF_RES, isBuiltinMesh, sanitizeMesh, type MeshAsset } from './meshsdf';
 import type { GFrame, GLink, GNode, Graph, NodeDef, ParamDef, ParamValue, RampStop } from './types';
 
@@ -103,6 +104,16 @@ const list: NodeDef[] = [
       B('kill', 'Kill On Hit', false),
       S('display', 'Display', ['Solid', 'Wire', 'Hidden'], 'Solid', { socket: false }),
       C('color', 'Color', '#77716b', { when: { key: 'display', in: ['Solid', 'Wire'] } }),
+    ] },
+  { type: 'separate', title: 'Separation', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
+    params: [
+      F('strength', 'Strength', 12, 0, 200, 0.1),
+      F('density', 'Target Density', 1, 0.05, 50, 0.05),
+      F('visc', 'Viscosity', 0, 0, 30),
+      F('px', 'Center X', 0, -20, 20), F('py', 'Center Y', 1.5, -2, 20), F('pz', 'Center Z', 0, -20, 20),
+      F('size', 'Domain Size', 4, 0.1, 60),
+      S('res', 'Grid Res', SEP_RES, '32', { socket: false }),
+      B('show', 'Show Domain', true),
     ] },
   { type: 'size', title: 'Size Over Life', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
     params: [F('start', 'Start ×', 1, 0, 10), F('end', 'End ×', 0.3, 0, 10), F('curve', 'Curve', 1, 0.1, 5)] },

@@ -76,7 +76,7 @@ export class FxPlayer {
     this.root.append(style, this.msg);
     host.appendChild(this.root);
     try {
-      this.stage = new Stage(this.root, { interactive: opts.interactive ?? true, maxPixelRatio: opts.maxPixelRatio });
+      this.stage = new Stage(this.root, { interactive: opts.interactive ?? true, maxPixelRatio: opts.maxPixelRatio, helpers: false });
       this.stage.playing = this.playingState;
       this.stage.setAutoRotate(!!opts.autoRotate);
       this.stage.setActive(false); // nothing to show until an effect is loaded

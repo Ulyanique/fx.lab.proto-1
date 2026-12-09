@@ -334,6 +334,25 @@ const knot = build('Molten Knot',
   { loop: 0, exposure: 1.05, bloom: 0.55, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.1, sun: 0.25, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
 );
 
+// glowing embers poured into a glass sphere: Separation keeps them from collapsing into a point, so they fill it like a liquid
+const jar = build('Ember Jar',
+  [
+    { y: 0, items: [
+      ['je', 'emitter', { shape: 'Disc', size: 0.06, py: 1.85, rate: 400, duration: 7, life: 30, lifeVar: 0, speed: 0.3, speedVar: 0.3, spread: 8, dirMode: 'Up', psize: 0.04, psizeVar: 0.3, temp: 1, tempVar: 0.15, cooling: 0.1, max: 3000, seed: 3 }],
+      ['jf', 'force', { fx: 0, fy: -9.8, fz: 0 }],
+      ['js', 'separate', { strength: 30, density: 1, visc: 3, px: 0, py: 1.05, pz: 0, size: 2.3, res: '32', show: false }],
+      ['jd', 'drag', { amount: 0.6 }],
+      ['jc', 'collider', { shape: 'Sphere', mode: 'Inside', py: 1.05, radius: 1, bounce: 0.1, friction: 0.4, display: 'Wire', color: '#3c4652', pradius: 0.5 }],
+      ['jr', 'render', sparkRender({ intensity: 1.1, hdr: 0.4, additive: 0.6, stretch: 0.01, fadeIn: 0.05, fadeOut: 0.02 })],
+    ] },
+  ],
+  [
+    { id: 'L1', type: 'light', x: 460, y: 160, params: { px: 0, py: 1, pz: 0, color: '#ff7a2a', intensity: 20 } },
+  ],
+  [],
+  { loop: 0, exposure: 1.05, bloom: 0.6, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.1, sun: 0.2, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
+);
+
 export const PRESETS: Record<string, Graph> = {
   Campfire: campfire,
   Explosion: explosion,
@@ -343,6 +362,7 @@ export const PRESETS: Record<string, Graph> = {
   'Plasma Vortex': vortex,
   'Spark Shower': shower,
   'Molten Knot': knot,
+  'Ember Jar': jar,
 };
 
 export const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));

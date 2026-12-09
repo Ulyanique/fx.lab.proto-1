@@ -4,13 +4,16 @@ import { SHAPES } from './defs';
 import type { Evaluator } from './evaluator';
 import { GpuEmitter, texSide } from './gpuemit';
 import { SWEEP_STEPS, colliderOf, sizeCurve } from './sim';
+import { separationOf, sepTexSize, type Separation } from './sepgrid';
 import { SDF_G, type Sdf } from './meshsdf';
 import { perlin, perm, seedKey } from './noise';
 import { GPU_MAX_PARTICLES, MAX_SUBSTEP, type LayerSpec } from './simcore';
 const MAXM = 8;
+/** Separation modifier code (outside the collider range 9…24; the collision loop only takes codes below it) */
+const SEPARATE = 30;
 
 const MOD_TYPE: Record<string, number> = {
-  force: 1, drag: 2, turbulence: 3, buoyancy: 4, vortex: 5, pointforce: 6, wind: 7, ground: 8, collider: 9,
+  force: 1, drag: 2, turbulence: 3, buoyancy: 4, vortex: 5, pointforce: 6, wind: 7, ground: 8, collider: 9, separate: SEPARATE,
 };
 /** collider uniform type = COLLIDER + (box ? 1 : 0) + (inside ? 2 : 0) + (kill ? 4 : 0) + (mesh ? 8 : 0) → 9…24 */
 const COLLIDER = 9;
@@ -69,6 +72,7 @@ precision highp int;
 precision highp sampler2D;
 precision highp sampler3D;
 uniform sampler3D tSdf; // mesh collider SDFs, stacked along z (see GpuSim.syncSdf)
+uniform sampler2D tGrid; // separation grid: (momentum xyz, density), z-slices side by side (see SepGrid)
 uniform sampler2D tPos, tVel, tAttr;
 uniform int uTexW, uCap, uSpawnStart, uSpawnCount, uSpawnRate;
 uniform uint uSerial, uSeed;
@@ -230,6 +234,37 @@ int sweep(int f, vec4 a, vec4 b, vec4 o, float r, inout vec3 pos, inout vec3 vel
   }
   return 0;
 }
+// Separation — mirror of sampleGrid()/separate() in sepgrid.ts. a = (domain min corner, cell size), b = (res, strength, ρ₀, viscosity)
+vec4 gridAt(vec4 a, int R, vec3 p) {
+  vec3 u = (p - a.xyz) / a.w - 0.5;
+  vec4 s = vec4(0.0);
+  if (!(u.x > -1.0 && u.y > -1.0 && u.z > -1.0 && u.x < float(R) && u.y < float(R) && u.z < float(R))) return s;
+  vec3 fl = floor(u), f = u - fl;
+  ivec3 i0 = ivec3(fl);
+  for (int dz = 0; dz < 2; dz++) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
+    ivec3 c = i0 + ivec3(dx, dy, dz);
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(R)))) continue;
+    float w = (dx == 1 ? f.x : 1.0 - f.x) * (dy == 1 ? f.y : 1.0 - f.y) * (dz == 1 ? f.z : 1.0 - f.z);
+    s += texelFetch(tGrid, ivec2(c.x + c.z * R, c.y), 0) * w;
+  }
+  return s;
+}
+float gridQ(vec4 a, int R, float r0, vec3 p) { return max(gridAt(a, R, p).w * r0 - 1.0, 0.0); }
+void separate(vec4 a, vec4 b, vec3 pos, inout vec3 vel) {
+  int R = int(b.x + 0.5);
+  float h = a.w, r0 = 1.0 / b.z;
+  if (b.y != 0.0) {
+    vec3 g = vec3(
+      gridQ(a, R, r0, pos + vec3(h, 0.0, 0.0)) - gridQ(a, R, r0, pos - vec3(h, 0.0, 0.0)),
+      gridQ(a, R, r0, pos + vec3(0.0, h, 0.0)) - gridQ(a, R, r0, pos - vec3(0.0, h, 0.0)),
+      gridQ(a, R, r0, pos + vec3(0.0, 0.0, h)) - gridQ(a, R, r0, pos - vec3(0.0, 0.0, h)));
+    vel += g * (-b.y * uDt * 0.5);
+  }
+  if (b.w > 0.0) {
+    vec4 g = gridAt(a, R, pos);
+    if (g.w > 1e-4) vel += (g.xyz / g.w - vel) * (1.0 - exp(-b.w * uDt));
+  }
+}
 uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 uint rngState;
 float rnd() { rngState = hash(rngState + 0x9e3779b9u); return float(rngState >> 8) * (1.0 / 16777216.0); }
@@ -308,7 +343,7 @@ void main() {
       vel += dd * (a.w * uDt * f / d);
     } else if (t == 7) {
       vel += (a.xyz - vel) * (1.0 - exp(-a.w * uDt));
-    }
+    } else if (t == ${SEPARATE}) separate(a, b, pos, vel);
   }
 
   // ---- integrate ----
@@ -334,7 +369,7 @@ void main() {
           vel.xz *= fr;
         }
       }
-    } else if (uModType[m] >= ${COLLIDER} && life > 0.0) {
+    } else if (uModType[m] >= ${COLLIDER} && uModType[m] < ${SEPARATE} && life > 0.0) {
       int f = uModType[m] - ${COLLIDER};
       vec4 b = uModB[m];
       if ((f & 8) != 0 && int(b.y + 0.5) < 4) continue; // missing mesh
@@ -474,6 +509,107 @@ function emptySdfTexture() {
   return emptySdf;
 }
 
+// Separation splat: one instanced point per (particle, cell corner); additive float blending sums the trilinear
+// weights into the grid texel of each corner (mirror of splatGrid() in sepgrid.ts).
+const SPLAT_VERT = /* glsl */ `
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+in vec3 position; // corner offset (0/1 per axis)
+uniform sampler2D tPos, tVel;
+uniform int uTexW, uR;
+uniform vec4 uDom; // domain min corner, cell size
+uniform float uW;
+flat out vec4 vVal;
+void main() {
+  gl_PointSize = 1.0;
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // clipped unless it lands
+  vVal = vec4(0.0);
+  ivec2 c = ivec2(gl_InstanceID % uTexW, gl_InstanceID / uTexW);
+  vec4 P = texelFetch(tPos, c, 0), V = texelFetch(tVel, c, 0);
+  if (V.w <= 0.0 || P.w >= V.w) return;
+  vec3 u = (P.xyz - uDom.xyz) / uDom.w - 0.5;
+  if (!(u.x > -1.0 && u.y > -1.0 && u.z > -1.0 && u.x < float(uR) && u.y < float(uR) && u.z < float(uR))) return;
+  vec3 fl = floor(u), f = u - fl;
+  ivec3 cell = ivec3(fl) + ivec3(position + 0.5);
+  if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, ivec3(uR)))) return;
+  vec3 w3 = mix(1.0 - f, f, position);
+  float w = w3.x * w3.y * w3.z * uW;
+  vVal = vec4(V.xyz * w, w);
+  vec2 px = (vec2(float(cell.x + cell.z * uR), float(cell.y)) + 0.5) / vec2(float(uR * uR), float(uR));
+  gl_Position = vec4(px * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+const SPLAT_FRAG = /* glsl */ `
+precision highp float;
+flat in vec4 vVal;
+out vec4 oVal;
+void main() { oVal = vVal; }
+`;
+
+/** Separation grid of one GPU layer (render target re-created when the resolution changes). */
+class SepGrid {
+  private rt: THREE.WebGLRenderTarget | null = null;
+  private res = 0;
+  private scene = new THREE.Scene();
+  private cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private mat: THREE.RawShaderMaterial;
+  private geo: THREE.InstancedBufferGeometry;
+  /** 32-bit float blending needs EXT_float_blend; otherwise the grid is half-float (blendable everywhere) */
+  private type: THREE.TextureDataType;
+
+  constructor(private renderer: THREE.WebGLRenderer, side: number, cap: number) {
+    this.type = renderer.extensions.has('EXT_float_blend') ? THREE.FloatType : THREE.HalfFloatType;
+    const g = (this.geo = new THREE.InstancedBufferGeometry());
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1]), 3));
+    g.instanceCount = cap;
+    this.mat = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3, vertexShader: SPLAT_VERT, fragmentShader: SPLAT_FRAG,
+      uniforms: { tPos: { value: null }, tVel: { value: null }, uTexW: { value: side }, uR: { value: 1 }, uDom: { value: new THREE.Vector4() }, uW: { value: 1 } },
+      depthTest: false, depthWrite: false, transparent: true,
+      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+      blendEquationAlpha: THREE.AddEquation, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor,
+    });
+    const pts = new THREE.Points(g, this.mat);
+    pts.frustumCulled = false;
+    this.scene.add(pts);
+  }
+
+  /** Splat live particles into the grid; returns the grid texture. */
+  splat(s: Separation, pos: THREE.Texture, vel: THREE.Texture, w: number): THREE.Texture {
+    if (!this.rt || this.res !== s.res) {
+      this.rt?.dispose();
+      const [W, H] = sepTexSize(s.res);
+      this.rt = new THREE.WebGLRenderTarget(W, H, {
+        type: this.type, format: THREE.RGBAFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+        depthBuffer: false, stencilBuffer: false, generateMipmaps: false,
+      });
+      this.res = s.res;
+    }
+    const u = this.mat.uniforms;
+    u.tPos.value = pos; u.tVel.value = vel; u.uR.value = s.res; u.uW.value = w;
+    (u.uDom.value as THREE.Vector4).set(s.ox, s.oy, s.oz, s.h);
+    const r = this.renderer, prev = r.getRenderTarget(), auto = r.autoClear, cc = new THREE.Color();
+    r.getClearColor(cc);
+    const ca = r.getClearAlpha();
+    r.autoClear = false;
+    r.setRenderTarget(this.rt);
+    r.setClearColor(0x000000, 0);
+    r.clear(true, false, false);
+    r.render(this.scene, this.cam);
+    r.setClearColor(cc, ca);
+    r.setRenderTarget(prev);
+    r.autoClear = auto;
+    return this.rt.texture;
+  }
+
+  dispose() {
+    this.rt?.dispose();
+    this.geo.dispose();
+    this.mat.dispose();
+  }
+}
+
 /** GPU particle state + solver for one layer. Rendering reads the current textures. */
 export class GpuSim {
   readonly side: number;
@@ -505,7 +641,7 @@ export class GpuSim {
       vertexShader: SIM_VERT,
       fragmentShader: SIM_FRAG,
       uniforms: {
-        tPos: u(null), tVel: u(null), tAttr: u(null), tPerm: u(permTexture()), tSdf: u(emptySdfTexture()),
+        tPos: u(null), tVel: u(null), tAttr: u(null), tPerm: u(permTexture()), tSdf: u(emptySdfTexture()), tGrid: u(permTexture()),
         uTexW: u(this.side), uCap: u(this.cap), uSpawnStart: u(0), uSpawnCount: u(0), uSpawnRate: u(0),
         uSerial: u(0), uSeed: u(seedKey(spec.seed)), uDt: u(0), uTime: u(0),
         uShape: u(1), uRadial: u(0), uEPos: u(new THREE.Vector3()),
@@ -609,11 +745,13 @@ export class GpuSim {
     const types = u.uModType.value as number[], A = u.uModA.value as THREE.Vector4[], B = u.uModB.value as THREE.Vector4[];
     const Cq = u.uModC.value as THREE.Vector4[], Dm = u.uModD.value as THREE.Vector4[];
     const sdfs: Sdf[] = [], slot: (Sdf | null)[] = new Array(MAXM).fill(null);
-    let m = 0;
+    const sep = separationOf(ev, this.spec.chain);
+    let m = 0, sepDone = false;
     for (let k = 1; k < this.spec.chain.length && m < MAXM; k++) {
       const { id, type } = this.spec.chain[k];
       const t = MOD_TYPE[type];
       if (!t) continue; // size-over-life is applied at render time
+      if (type === 'separate') { if (!sep || sepDone) continue; sepDone = true; } // only the first Separation acts
       const M = (key: string) => ev.num(id, key);
       types[m] = t;
       B[m].set(0, 0, 0, 0);
@@ -629,6 +767,7 @@ export class GpuSim {
           A[m].set(M('wx') * g, M('wy') * g, M('wz') * g, M('influence'));
           break;
         }
+        case 'separate': A[m].set(sep!.ox, sep!.oy, sep!.oz, sep!.h); B[m].set(sep!.res, sep!.strength, sep!.rho0, sep!.visc); break;
         case 'ground': A[m].set(M('height'), M('bounce'), M('friction'), ev.param(id, 'kill') ? 1 : 0); Dm[m].set(M('pradius'), 0, 0, 0); break;
         case 'collider': {
           const c = colliderOf(ev, id, dt);
@@ -655,6 +794,11 @@ export class GpuSim {
     }
 
     const src = this.rt[this.cur], dst = this.rt[1 - this.cur];
+    if (sep) {
+      // splat this step's starting state (before spawning, like the CPU) — Density × particles weigh 1/×
+      this.grid ??= new SepGrid(this.renderer, this.side, this.cap);
+      u.tGrid.value = this.grid.splat(sep, src.textures[0], src.textures[1], 1 / Math.max(1e-3, mul));
+    }
     u.tPos.value = src.textures[0]; u.tVel.value = src.textures[1]; u.tAttr.value = src.textures[2];
     const prev = this.renderer.getRenderTarget();
     this.renderer.setRenderTarget(dst);
@@ -663,6 +807,7 @@ export class GpuSim {
     this.cur = 1 - this.cur;
   }
 
+  private grid: SepGrid | null = null;
   private sdfList: Sdf[] = [];
   private sdfZ = new Map<Sdf, number>();
   private sdfTex: THREE.Data3DTexture | null = null;
@@ -705,6 +850,7 @@ export class GpuSim {
   }
 
   dispose() {
+    this.grid?.dispose();
     this.sdfTex?.dispose();
     this.counter.dispose();
     this.rt.forEach((t) => t.dispose());

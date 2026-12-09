@@ -44,6 +44,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
 | Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
 | Collider | *Modifier › Collider*: a sphere, box or **mesh** that particles bounce off (`Keep: Outside`) or stay inside (`Keep: Inside`, a container), with Bounce, Friction and Kill On Hit. Boxes and meshes can be rotated (Rot X/Y/Z, Euler XYZ). `Particle Radius ×` treats each particle as a sphere of that multiple of its size (0 = points), so big particles rest on the surface instead of sinking halfway in. Fast particles are swept along their path, so they don't tunnel through thin walls. See [Mesh colliders](#mesh-colliders). Position, size and rotation can be wired or keyframed. It's drawn in the scene (`Display`: Solid / Wire / Hidden) and works the same on CPU and GPU. See the *Spark Shower* and *Molten Knot* presets |
+| Separation | *Modifier › Separation*: soft particle–particle collisions, so particles push each other apart instead of collapsing into a point. Poured into a container they fill it like a liquid; dense clouds stay evenly spread. Works the same on CPU and GPU. See [Separation](#separation) and the *Ember Jar* preset |
 | Snapshot | `PNG` in the viewport |
 | Standalone HTML | `HTML` in the top bar: one `.html` file with the player and this effect inside (~670 KB). It opens straight from disk with no server, so you can send it to anyone |
 | GPU particles | Emitter › Simulation = `GPU`: the layer is simulated on the graphics card, up to ~1M particles (`GPU Count`). `Density ×` multiplies Rate and Burst, so an effect tuned on the CPU can be scaled up as is. The node shows `· GPU`. Where float render targets aren't available it shows `· GPU→CPU` and runs on the CPU instead |
@@ -81,6 +82,17 @@ Set a Collider's `Shape` to **Mesh** and pick a built-in shape (Torus Knot, Toru
   - The trace is capped at 24 steps plus 6 bisection steps, on both CPU and GPU.
 - **Particle size.** The radius follows the drawn size: spawn size × the Size Over Life curve (the last Size Over Life in the chain wins, as in the renderer), so particles that shrink settle deeper. *Ground* has the same `Particle Radius ×` parameter.
 - **Limitations.** Mesh features thinner than about one SDF cell (`Size × 1.2 / Res`) are not resolved. Open (non-watertight) meshes work best with Keep: Outside.
+
+### Separation
+
+Particles of one emitter interact through a uniform grid inside a box domain (`Center`, `Domain Size`, `Grid Res` 16…64 cells per axis). Outside the domain the node does nothing. The domain is drawn as a blue wire box in the editor (`Show Domain`); the box never appears in offline renders, PNGs, recordings, thumbnails or the player.
+
+- **Each step**, every live particle adds its velocity and a weight to the 8 cells around it, with trilinear weights. The grid then holds density (particles per cell) and momentum.
+- **Push.** Each particle samples the grid one cell away on each axis and is pushed down the gradient of the excess density `max(ρ / Target Density − 1, 0)`, scaled by `Strength` (an acceleration, units/s²). Below `Target Density` particles don't push at all. Splatting and sampling use the same kernel, so a lone particle's own contribution is symmetric and never moves it.
+- **Viscosity** pulls each particle's velocity toward the local mean (momentum / density). It calms the jitter of a dense pile and makes the crowd move like a fluid. 2–5 works well with a Strength of 20–40.
+- **Order.** The grid is built from the positions at the start of the step, and the push acts at the node's place in the chain, like a force. Only the first Separation node of an emitter acts.
+- **GPU.** The grid is a float texture (z-slices side by side). The splat draws one instanced point per particle and cell corner with additive blending: 32-bit where `EXT_float_blend` is available, otherwise 16-bit. Particles of a `Density ×` layer weigh 1/×, so a GPU layer scaled up 8× keeps the same density as its CPU version. In headless checks, positions read back from the GPU match the CPU solver to within a few thousandths (mean, spread and height quantiles of ~1,900 particles in the Ember Jar).
+- **Limitations.** Particles only interact within the same emitter. The grid has no notion of particle size: the spacing comes from `Target Density` and the cell size (`Domain Size / Grid Res`), so finer grids give tighter packing but cost more. A thin layer resting on the ground has no vertical density gradient, so particles spread sideways rather than heaping up on an open floor; in a container they stack.
 
 ## Player (embedding effects)
 
@@ -138,6 +150,7 @@ src/
     noise.ts      Perlin / curl noise and the shared noise texture
     presets.ts    built-in example effects
     meshsdf.ts    collider meshes: storage, built-ins, SDF bake + sampling
+    sepgrid.ts    Separation: density/momentum grid splat + sampling (CPU; GLSL mirror in gpusim.ts)
   player/         embeddable player: FxPlayer + <fx-player> (lib build: vite.player.config.ts)
   ui/             node editor, viewport, timeline, param controls, presets menu (+ thumbnail renderer), layout
   utils/          zip writer, standalone HTML export
@@ -157,7 +170,7 @@ The worker is inlined into the bundle (`?worker&inline`), so the single-file bui
 
 ### GPU simulation
 
-Emitters set to `GPU` skip the worker entirely. Their state lives in three `RGBA32F` textures: position + age, velocity + life, and size/rotation/temperature/seed. Each sub-step, a fragment shader reads last frame's textures and writes the next frame's, with multiple render targets so it takes one draw call. Particles sit in a ring buffer. The CPU only decides how many to spawn this step (same rules as the CPU solver: rate, burst, delay, duration), and the shader respawns that wrapping slot range with a per-slot hash RNG. All modifiers are supported: Force, Drag, Turbulence (curl of the same Perlin noise as the CPU solver), Buoyancy, Vortex, Point Force, Wind, Ground, Collider and Size Over Life. The particle vertex shader reads the textures via `gl_InstanceID`, so particle data never round-trips to the CPU.
+Emitters set to `GPU` skip the worker entirely. Their state lives in three `RGBA32F` textures: position + age, velocity + life, and size/rotation/temperature/seed. Each sub-step, a fragment shader reads last frame's textures and writes the next frame's, with multiple render targets so it takes one draw call. Particles sit in a ring buffer. The CPU only decides how many to spawn this step (same rules as the CPU solver: rate, burst, delay, duration), and the shader respawns that wrapping slot range with a per-slot hash RNG. All modifiers are supported: Force, Drag, Turbulence (curl of the same Perlin noise as the CPU solver), Buoyancy, Vortex, Point Force, Wind, Ground, Collider, Separation (an extra splat pass into a density grid) and Size Over Life. The particle vertex shader reads the textures via `gl_InstanceID`, so particle data never round-trips to the CPU.
 
 The live count (`GPU N` in the overlay, the badge on the node) is exact: a shader sums the alive flags in 16×16 blocks down to one texel, which is read back asynchronously (PBO + fence), so the pipeline never waits. It lags by a frame or two; until the first readback arrives (e.g. right after a seek) an estimate from the emission history is shown as `GPU ~N`.
 
