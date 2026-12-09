@@ -259,6 +259,45 @@ export function meshSdf(g: Graph | undefined, key: string, res: number): Sdf | n
   return m ? remember(sdfCache, k, bakeSdf(m.pos, m.idx, res)) : null;
 }
 
+// ---------------------------------------------------------------------------------------------- background baking
+
+/** Bakes an SDF somewhere else (a Web Worker); installed by the live viewport, see sdfbaker.ts. */
+export type SdfBaker = (m: MeshData, res: number) => Promise<Sdf>;
+let baker: SdfBaker | null = null;
+const pending = new Set<string>();
+const readyListeners = new Set<() => void>();
+
+export function setSdfBaker(b: SdfBaker | null) { baker = b; }
+
+/** Called whenever a background bake lands in the cache. Returns an unsubscribe function. */
+export function onSdfReady(f: () => void): () => void {
+  readyListeners.add(f);
+  return () => { readyListeners.delete(f); };
+}
+
+/**
+ * Non-blocking `meshSdf`: the cached SDF, or null while it bakes in the background (then `onSdfReady`
+ * fires). Without an installed baker this is just the synchronous `meshSdf`.
+ */
+export function meshSdfAsync(g: Graph | undefined, key: string, res: number): Sdf | null {
+  if (!baker) return meshSdf(g, key, res);
+  const ck = meshKey(g, key);
+  if (!ck) return null;
+  const k = ck + '|' + res;
+  const hit = sdfCache.get(k);
+  if (hit) return hit;
+  if (!pending.has(k)) {
+    const m = meshData(g, key);
+    if (!m) return null;
+    pending.add(k);
+    baker(m, res)
+      .catch(() => bakeSdf(m.pos, m.idx, res)) // worker failed: bake here after all
+      .then((s) => { remember(sdfCache, k, s); })
+      .finally(() => { pending.delete(k); readyListeners.forEach((f) => f()); });
+  }
+  return null;
+}
+
 /** Mesh ids used by Collider nodes (built-ins excluded). */
 export function usedMeshes(g: Pick<Graph, 'nodes'>): Set<string> {
   const s = new Set<string>();
@@ -310,8 +349,8 @@ export function bakeSdf(pos: Float32Array, idx: Uint32Array, res: number): Sdf {
   const R = Math.max(4, Math.min(128, Math.round(res))), N = R * R * R;
   const h = (2 * SDF_G) / (R - 1);
   const X = (i: number) => -SDF_G + i * h;
-  const dist = new Float32Array(N).fill(Infinity);
-  const cp = new Float32Array(N * 3);
+  const dist = new Float64Array(N).fill(Infinity);
+  const cp = new Float64Array(N * 3);
   const ntri = idx.length / 3;
   // 1) narrow band
   const band = 1.5 * h;
@@ -329,25 +368,34 @@ export function bakeSdf(pos: Float32Array, idx: Uint32Array, res: number): Sdf {
     }
   }
   // 2) propagate closest points: 8 sweep orders, each cell looks at its predecessor along x, y, z
-  const step = [1, R, R * R];
-  for (let s = 0; s < 8; s++) {
-    const sx = s & 1 ? -1 : 1, sy = s & 2 ? -1 : 1, sz = s & 4 ? -1 : 1;
-    for (let zi = 0; zi < R; zi++) {
-      const z = sz > 0 ? zi : R - 1 - zi;
-      for (let yi = 0; yi < R; yi++) {
-        const y = sy > 0 ? yi : R - 1 - yi;
-        for (let xi = 0; xi < R; xi++) {
-          const x = sx > 0 ? xi : R - 1 - xi;
-          const ci = x + R * (y + R * z), p = [X(x), X(y), X(z)], at = [x, y, z], sg = [sx, sy, sz];
-          for (let k = 0; k < 3; k++) {
-            const nb = at[k] - sg[k];
-            if (nb < 0 || nb >= R) continue;
-            const ni = ci - sg[k] * step[k];
-            if (dist[ni] === Infinity) continue;
-            const dx = p[0] - cp[ni * 3], dy = p[1] - cp[ni * 3 + 1], dz = p[2] - cp[ni * 3 + 2];
-            const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            if (d < dist[ci]) { dist[ci] = d; cp[ci * 3] = cp[ni * 3]; cp[ci * 3 + 1] = cp[ni * 3 + 1]; cp[ci * 3 + 2] = cp[ni * 3 + 2]; }
-          }
+  //    (allocation-free inner loop — this is the hot part of the bake)
+  const XS = new Float64Array(R);
+  for (let k = 0; k < R; k++) XS[k] = X(k);
+  const RR = R * R;
+  const relax = (ci: number, ni: number, px: number, py: number, pz: number) => {
+    const d0 = dist[ni];
+    if (d0 === Infinity) return;
+    const n3 = ni * 3;
+    const dx = px - cp[n3], dy = py - cp[n3 + 1], dz = pz - cp[n3 + 2];
+    const dd = dx * dx + dy * dy + dz * dz, cur = dist[ci];
+    if (dd < cur * cur) {
+      dist[ci] = Math.sqrt(dd);
+      const c3 = ci * 3;
+      cp[c3] = cp[n3]; cp[c3 + 1] = cp[n3 + 1]; cp[c3 + 2] = cp[n3 + 2];
+    }
+  };
+  for (let sw = 0; sw < 8; sw++) {
+    const sx = sw & 1 ? -1 : 1, sy = sw & 2 ? -1 : 1, sz = sw & 4 ? -1 : 1;
+    const x0 = sx > 0 ? 0 : R - 1, y0 = sy > 0 ? 0 : R - 1, z0 = sz > 0 ? 0 : R - 1;
+    for (let zi = 0, z = z0; zi < R; zi++, z += sz) {
+      const pz = XS[z], hasZ = zi > 0;
+      for (let yi = 0, y = y0; yi < R; yi++, y += sy) {
+        const py = XS[y], hasY = yi > 0, row = R * (y + R * z);
+        for (let xi = 0, x = x0; xi < R; xi++, x += sx) {
+          const ci = row + x, px = XS[x];
+          if (xi > 0) relax(ci, ci - sx, px, py, pz);
+          if (hasY) relax(ci, ci - sy * R, px, py, pz);
+          if (hasZ) relax(ci, ci - sz * RR, px, py, pz);
         }
       }
     }

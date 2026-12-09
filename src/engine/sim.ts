@@ -68,6 +68,18 @@ export function shapeSdf(c: Collider, x: number, y: number, z: number): number {
   return Math.hypot(Math.max(qx, 0), Math.max(qy, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qy, qz), 0);
 }
 
+/**
+ * Size-over-life curve of a chain — the last Size node wins, exactly as the renderers apply it — as
+ * [start, end, curve], or null. Collisions use it so a particle's radius follows its drawn size.
+ */
+export function sizeCurve(ev: Evaluator, chain: ChainItem[]): [number, number, number] | null {
+  let s: [number, number, number] | null = null;
+  for (const c of chain) if (c.type === 'size') s = [ev.num(c.id, 'start'), ev.num(c.id, 'end'), ev.num(c.id, 'curve')];
+  return s;
+}
+/** Size multiplier at life fraction u ∈ [0, 1]. Mirrored in gpusim.ts (uSol) and shaders.ts (uSOL). */
+export const sizeMul = (s: [number, number, number] | null, u: number) => (s ? s[0] + (s[1] - s[0]) * Math.pow(Math.max(0, u), s[2]) : 1);
+
 /** Max sphere-tracing steps for the swept test (bounded so the GPU loop is too). */
 export const SWEEP_STEPS = 24;
 
@@ -448,16 +460,19 @@ export class ParticleSystem {
 
     // ---- post modifiers (collision, size) ----
     let killed = false;
+    const sc = sizeCurve(ev, chain); // particle radius = Particle Radius × drawn size (size0 × size over life)
+    const drawn = (i: number) => this.size0[i] * sizeMul(sc, data[i * 4 + 2]);
     for (let m = 1; m < chain.length; m++) {
       const id = chain[m].id;
       const M = (k: string) => ev.num(id, k);
       if (chain[m].type === 'ground') {
         const h = M('height'), bounce = M('bounce'), fr = 1 - M('friction') * Math.min(1, dt * 8);
-        const kill = !!ev.param(id, 'kill');
+        const kill = !!ev.param(id, 'kill'), pr = M('pradius');
         for (let i = 0; i < this.n; i++) {
-          if (pos[i * 3 + 1] < h) {
+          const hr = pr > 0 ? h + pr * drawn(i) : h;
+          if (pos[i * 3 + 1] < hr) {
             if (kill) { age[i] = lf[i] + 1; killed = true; continue; }
-            pos[i * 3 + 1] = h;
+            pos[i * 3 + 1] = hr;
             if (vel[i * 3 + 1] < 0) vel[i * 3 + 1] *= -bounce;
             vel[i * 3] *= fr; vel[i * 3 + 2] *= fr;
           }
@@ -466,7 +481,7 @@ export class ParticleSystem {
         const c = colliderOf(ev, id, dt);
         for (let i = 0; i < this.n; i++) {
           if (age[i] >= lf[i]) continue; // already killed by an earlier collider this step
-          if (collide(pos, vel, i, c, this.size0[i]) && c.kill) { age[i] = lf[i] + 1; killed = true; }
+          if (collide(pos, vel, i, c, c.pr ? drawn(i) : 0) && c.kill) { age[i] = lf[i] + 1; killed = true; }
         }
       } else if (chain[m].type === 'size') {
         const a = M('start'), b = M('end'), c = M('curve');

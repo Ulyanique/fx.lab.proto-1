@@ -3,7 +3,7 @@ import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { SHAPES } from './defs';
 import type { Evaluator } from './evaluator';
 import { GpuEmitter, texSide } from './gpuemit';
-import { SWEEP_STEPS, colliderOf } from './sim';
+import { SWEEP_STEPS, colliderOf, sizeCurve } from './sim';
 import { SDF_G, type Sdf } from './meshsdf';
 import { perlin, perm, seedKey } from './noise';
 import { GPU_MAX_PARTICLES, MAX_SUBSTEP, type LayerSpec } from './simcore';
@@ -84,6 +84,7 @@ uniform vec4 uModA[${MAXM}];
 uniform vec4 uModB[${MAXM}];
 uniform vec4 uModC[${MAXM}]; // collider orientation (quaternion)
 uniform vec4 uModD[${MAXM}]; // collider: x = particle radius factor
+uniform vec4 uSol; // size over life of this chain (enabled, start, end, curve) — the drawn size, for particle radii
 layout(location = 0) out vec4 oPos;   // xyz position, w age
 layout(location = 1) out vec4 oVel;   // xyz velocity, w life (<0 = dead)
 layout(location = 2) out vec4 oAttr;  // size0, rotation, temperature, seed
@@ -318,14 +319,16 @@ void main() {
   temp *= uCool;
 
   // ---- collisions (post) ----
+  float sizeMul = uSol.x > 0.5 ? uSol.y + (uSol.z - uSol.y) * pow(clamp(age / max(life, 1e-6), 0.0, 1.0), uSol.w) : 1.0; // mirror of sizeMul() in sim.ts
   for (int m = 0; m < ${MAXM}; m++) {
     if (m >= uModCount) break;
     if (uModType[m] == 8) {
       vec4 a = uModA[m];
-      if (pos.y < a.x) {
+      float gy = a.x + uModD[m].x * A.x * sizeMul;
+      if (pos.y < gy) {
         if (a.w > 0.5) { life = -1.0; }
         else {
-          pos.y = a.x;
+          pos.y = gy;
           if (vel.y < 0.0) vel.y *= -a.y;
           float fr = 1.0 - a.z * min(1.0, uDt * 8.0);
           vel.xz *= fr;
@@ -335,7 +338,7 @@ void main() {
       int f = uModType[m] - ${COLLIDER};
       vec4 b = uModB[m];
       if ((f & 8) != 0 && int(b.y + 0.5) < 4) continue; // missing mesh
-      float pr = max(0.0, uModD[m].x * A.x);
+      float pr = max(0.0, uModD[m].x * A.x * sizeMul);
       int sw = (f & 2) == 0 ? sweep(f, uModA[m], b, uModC[m], pr, pos, vel) : 0;
       bool hit = sw == 2 || ((f & 8) != 0 ? collideMesh((f & 2) != 0, uModA[m], b, uModC[m], pr, pos, vel)
                                           : collide(f, uModA[m], b, uModC[m], pr, pos, vel));
@@ -514,6 +517,7 @@ export class GpuSim {
         uModB: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
         uModC: u(Array.from({ length: MAXM }, () => new THREE.Vector4(0, 0, 0, 1))),
         uModD: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
+        uSol: u(new THREE.Vector4(0, 1, 1, 1)),
       },
       depthTest: false,
       depthWrite: false,
@@ -625,7 +629,7 @@ export class GpuSim {
           A[m].set(M('wx') * g, M('wy') * g, M('wz') * g, M('influence'));
           break;
         }
-        case 'ground': A[m].set(M('height'), M('bounce'), M('friction'), ev.param(id, 'kill') ? 1 : 0); break;
+        case 'ground': A[m].set(M('height'), M('bounce'), M('friction'), ev.param(id, 'kill') ? 1 : 0); Dm[m].set(M('pradius'), 0, 0, 0); break;
         case 'collider': {
           const c = colliderOf(ev, id, dt);
           types[m] = COLLIDER + (c.box ? 1 : 0) + (c.inside ? 2 : 0) + (c.kill ? 4 : 0) + (c.mesh ? 8 : 0);
@@ -643,6 +647,8 @@ export class GpuSim {
       m++;
     }
     u.uModCount.value = m;
+    const sc = sizeCurve(ev, this.spec.chain);
+    (u.uSol.value as THREE.Vector4).set(sc ? 1 : 0, sc?.[0] ?? 1, sc?.[1] ?? 1, sc?.[2] ?? 1);
     if (sdfs.length || this.sdfList.length) {
       const z0 = this.syncSdf(sdfs);
       for (let k = 0; k < m; k++) if (slot[k]) B[k].z = z0.get(slot[k]!)!;
@@ -694,8 +700,8 @@ export class GpuSim {
 
   /** Size-over-life uniform for the render shader: (enabled, start, end, curve). Last Size node wins, like the CPU path. */
   sizeOverLife(ev: Evaluator, out: THREE.Vector4) {
-    out.set(0, 1, 1, 1);
-    for (const c of this.spec.chain) if (c.type === 'size') out.set(1, ev.num(c.id, 'start'), ev.num(c.id, 'end'), ev.num(c.id, 'curve'));
+    const s = sizeCurve(ev, this.spec.chain);
+    if (s) out.set(1, s[0], s[1], s[2]); else out.set(0, 1, 1, 1);
   }
 
   dispose() {

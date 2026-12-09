@@ -82,7 +82,7 @@ const list: NodeDef[] = [
       F('gust', 'Gust', 0.5, 0, 2), F('gustFreq', 'Gust Freq', 0.3, 0, 5), F('influence', 'Influence', 1, 0, 10),
     ] },
   { type: 'ground', title: 'Ground', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
-    params: [F('height', 'Height', 0, -2, 10), F('bounce', 'Bounce', 0.4, 0, 1), F('friction', 'Friction', 0.3, 0, 1), B('kill', 'Kill On Hit', false)] },
+    params: [F('height', 'Height', 0, -2, 10), F('bounce', 'Bounce', 0.4, 0, 1), F('friction', 'Friction', 0.3, 0, 1), F('pradius', 'Particle Radius ×', 0, 0, 2), B('kill', 'Kill On Hit', false)] },
   { type: 'collider', title: 'Collider', cat: 'Modifier', in: { type: 'particles', label: 'Particles' }, out: 'particles',
     params: [
       S('shape', 'Shape', ['Sphere', 'Box', 'Mesh'], 'Sphere', { socket: false }),

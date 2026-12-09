@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { meshData, meshKey } from './meshsdf';
+import { meshData, meshKey, onSdfReady } from './meshsdf';
+import { installSdfWorker } from './sdfbaker';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -380,6 +381,13 @@ export class Stage {
     this.gpuOk = gpuSimSupported(this.renderer);
     this.rt.gpuSim = this.gpuOk;
     this.sim.setGpu(this.gpuOk);
+    if (!opts.still) {
+      // mesh SDFs for GPU layers bake in a worker instead of stalling the UI; when one lands, the GPU layers
+      // colliding with meshes re-simulate from 0 to now, so the result is the same as an inline bake
+      installSdfWorker();
+      this.ev.asyncSdf = true;
+      this.offSdf = onSdfReady(() => this.resetMeshGpuLayers());
+    }
     container.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.display = 'block';
 
@@ -532,6 +540,14 @@ export class Stage {
     this.sim.restart();
     this.freed = [];
     for (const L of this.layers.values()) L.reset();
+  }
+
+  private offSdf?: () => void;
+  private resetMeshGpuLayers() {
+    if (this.offline) return;
+    for (const L of this.layers.values()) {
+      if (L.gpu?.spec.chain.some((c) => c.type === 'collider' && this.ev.str(c.id, 'shape') === 'Mesh')) L.reset();
+    }
   }
 
   /** Jump to time t: the simulation re-runs from 0 up to t (CPU layers in the worker, GPU layers here). */
@@ -800,6 +816,7 @@ export class Stage {
     if (this.offline) throw new Error('A render is already in progress');
     this.stopRecording();
     this.offline = true;
+    this.ev.asyncSdf = false; // exact frames: bake mesh SDFs inline
     cancelAnimationFrame(this.raf);
     const canvas = this.renderer.domElement;
     const prevPR = this.renderer.getPixelRatio();
@@ -877,6 +894,7 @@ export class Stage {
       if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
       throw e;
     } finally {
+      this.ev.asyncSdf = !this.still;
       this.renderer.setPixelRatio(prevPR);
       this.composer.setPixelRatio(prevPR);
       this.offline = false;
@@ -923,6 +941,7 @@ export class Stage {
   }
 
   dispose() {
+    this.offSdf?.();
     cancelAnimationFrame(this.raf);
     this.stopRecording();
     this.sim.dispose();

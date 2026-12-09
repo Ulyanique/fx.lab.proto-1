@@ -1,7 +1,7 @@
 import { DEFS, defaultParams } from './defs';
 import { perlin } from './noise';
 import { sampleCurve } from './anim';
-import { meshSdf, type Sdf } from './meshsdf';
+import { meshSdf, meshSdfAsync, type Sdf } from './meshsdf';
 import type { GNode, Graph, ParamValue } from './types';
 
 /** Evaluates node parameters (incl. values wired into param sockets) at the current time. */
@@ -71,9 +71,16 @@ export class Evaluator {
     return r;
   }
 
-  /** Baked SDF of a Collider's mesh (cached per thread), or null if its mesh is missing. */
+  /**
+   * Non-blocking SDF lookups (the live viewport): a mesh that isn't baked yet reads as missing until its
+   * background bake lands. Off by default — simulations that must be exact (worker, offline, stills) bake inline.
+   */
+  asyncSdf = false;
+
+  /** Baked SDF of a Collider's mesh (cached per thread), or null if its mesh is missing (or still baking, see asyncSdf). */
   sdf(id: string): Sdf | null {
-    return meshSdf(this.graph, this.str(id, 'mesh'), parseInt(this.str(id, 'res'), 10) || 48);
+    const key = this.str(id, 'mesh'), res = parseInt(this.str(id, 'res'), 10) || 48;
+    return this.asyncSdf ? meshSdfAsync(this.graph, key, res) : meshSdf(this.graph, key, res);
   }
 
   str(id: string, key: string): string {

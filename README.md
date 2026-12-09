@@ -70,16 +70,17 @@ Set a Collider's `Shape` to **Mesh** and pick a built-in shape (Torus Knot, Toru
 
 - **Import.** All meshes in the file are merged with their transforms. The result is centered and scaled so its largest dimension is 1, which makes `Size` the mesh's size in world units. Vertices are welded, and meshes over 20k triangles are simplified by vertex clustering.
 - **Storage.** The mesh is stored inside the effect (`graph.meshes`: quantized 16-bit vertices + indices, base64). It travels with JSON export, HTML export, the library and node copy/paste. Importing the same file twice reuses one entry, and meshes no Collider uses are dropped on load.
-- **Collision.** The mesh is baked into a signed distance field (`SDF Res` 32/48/64 per axis; the knot at 64³ takes ~0.15 s), cached per thread and shared by every Collider using it.
+- **Collision.** The mesh is baked into a signed distance field (`SDF Res` 32/48/64 per axis; the 7,200-triangle knot at 64³ takes ~85 ms), cached per thread and shared by every Collider using it.
   - The bake computes exact distances near the surface and propagates them to the rest of the grid. Inside vs outside is decided by ray parity along x, y and z with a 2-of-3 vote, so a small hole doesn't flip the sign.
+  - In the editor, the bake runs in a background worker (`sdf.worker.ts`), so importing a mesh or changing `SDF Res` doesn't freeze the UI. Until the bake lands, GPU layers treat that Collider as absent; then every GPU layer that uses a mesh Collider re-simulates from 0 to the current time, so the result matches an inline bake. CPU layers bake in the simulation worker, so they never block the UI. Offline renders, PNG stills and preset thumbnails bake synchronously so every frame is exact. If workers are unavailable, the bake falls back to the main thread.
   - A particle that penetrates is moved back onto the surface along the SDF gradient. Its normal velocity is reflected with Bounce, and its tangential velocity is damped by Friction, as with the sphere.
   - `Keep: Inside` turns a closed mesh into a container.
 - **CPU and GPU.** The CPU solver samples the field with the same trilinear math as the GPU shader, which reads it from a float 3D texture (one z-slab per mesh) with `texelFetch`. Both paths give the same result.
 - **Fast particles (all shapes, Keep: Outside).** If a particle moved further this step than the shape's thinnest half-size (one SDF cell for meshes), its path from the previous position is sphere-traced through the SDF. The entry point is refined by bisection, and the particle is rewound there so it bounces off the side it came from.
   - A particle that starts the step in contact (resting or sliding) instead has the inward part of its motion removed. This keeps a thin slab (e.g. 0.03 thick) from leaking sparks.
   - The trace is capped at 24 steps plus 6 bisection steps, on both CPU and GPU.
-- **Particle size.** The size used for `Particle Radius ×` is the spawn size, before Size Over Life.
-- **Limitations.** Mesh features thinner than about one SDF cell (`Size × 1.2 / Res`) are not resolved. Open (non-watertight) meshes work best with Keep: Outside. Ground ignores particle radius.
+- **Particle size.** The radius follows the drawn size: spawn size × the Size Over Life curve (the last Size Over Life in the chain wins, as in the renderer), so particles that shrink settle deeper. *Ground* has the same `Particle Radius ×` parameter.
+- **Limitations.** Mesh features thinner than about one SDF cell (`Size × 1.2 / Res`) are not resolved. Open (non-watertight) meshes work best with Keep: Outside.
 
 ## Player (embedding effects)
 

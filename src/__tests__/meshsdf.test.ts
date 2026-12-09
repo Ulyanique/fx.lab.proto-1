@@ -285,3 +285,79 @@ describe('particle radius and swept collisions', () => {
     expect(below).toBe(0); // falling ~20 m/s → 0.66 per step vs a 0.04 slab
   });
 });
+
+describe('radius follows the drawn size', () => {
+  const chainGraph = (extra: { id: string; type: string; params: Record<string, unknown> }[]) => {
+    const nodes = [
+      { id: 'e', type: 'emitter', x: 0, y: 0, params: { ...defaultParams('emitter'), rate: 0, burst: 50, shape: 'Point', py: 1, speed: 0, speedVar: 0, spread: 0, life: 4, lifeVar: 0, psize: 0.2, psizeVar: 0, max: 100 } },
+      { id: 'f', type: 'force', x: 0, y: 0, params: { ...defaultParams('force'), fy: -9.8 } },
+      ...extra.map((n) => ({ ...n, x: 0, y: 0, params: { ...defaultParams(n.type), ...n.params } })),
+      { id: 'r', type: 'render', x: 0, y: 0, params: defaultParams('render') },
+      { id: 'o', type: 'output', x: 0, y: 0, params: defaultParams('output') },
+    ];
+    const ids = nodes.filter((n) => n.type !== 'output').map((n) => n.id);
+    const links = ids.map((id, i) => ({ id: 'l' + i, from: id, to: ids[i + 1] ?? 'o', port: 'in' }));
+    return normalizeGraph({ nodes, links });
+  };
+  const ysAt = (g: Graph, secs: number) => {
+    const core = new SimCore();
+    core.setGraph(g);
+    for (let t = 0; t < secs - 1e-9; t += 1 / 30) core.advance(1 / 30);
+    const L = core.pack({ cam: [0, 2, 8], fwd: [0, 0, -1] })[0];
+    return Array.from({ length: L.n }, (_, i) => L.buf[i * STRIDE + OFF_POS + 1]);
+  };
+
+  it('Ground: particles rest at height + radius', () => {
+    const ys = ysAt(chainGraph([{ id: 'g', type: 'ground', params: { height: 0, bounce: 0, pradius: 0.5 } }]), 1);
+    expect(ys.length).toBe(50);
+    for (const y of ys) expect(y).toBeCloseTo(0.1, 5); // 0.5 × size 0.2
+    const pts = ysAt(chainGraph([{ id: 'g', type: 'ground', params: { height: 0, bounce: 0 } }]), 1);
+    for (const y of pts) expect(y).toBeCloseTo(0, 5); // radius factor 0 = points (as before)
+  });
+
+  it('Size Over Life shrinks the radius as the particle shrinks (last Size node wins, like the renderer)', () => {
+    const g = chainGraph([
+      { id: 'g', type: 'ground', params: { height: 0, bounce: 0, pradius: 1 } },
+      { id: 's0', type: 'size', params: { start: 3, end: 3, curve: 1 } },
+      { id: 's', type: 'size', params: { start: 1, end: 0, curve: 1 } },
+    ]);
+    // at t = 2 s the life fraction is ≈ 0.5 → drawn size 0.1 → resting height 0.1
+    const ys = ysAt(g, 2);
+    for (const y of ys) expect(y).toBeCloseTo(0.2 * (1 - 2 / 4), 2);
+  });
+});
+
+describe('background SDF baking', () => {
+  it('async lookups return null until the bake lands, then notify and serve the cached SDF', async () => {
+    const { setSdfBaker, onSdfReady, meshSdfAsync } = await import('../engine/meshsdf');
+    const { Evaluator } = await import('../engine/evaluator');
+    const calls: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    setSdfBaker(async (m, res) => { calls.push(res); await gate; return bakeSdf(m.pos, m.idx, res); });
+    try {
+      const asset = encodeMesh('oct', [1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1], [0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5]);
+      const g = normalizeGraph({ nodes: [{ id: 'c', type: 'collider', x: 0, y: 0, params: { shape: 'Mesh', mesh: 'oct1', res: '32' } }], links: [], meshes: { oct1: asset } });
+      const ev = new Evaluator();
+      ev.setGraph(g);
+      expect(ev.sdf('c')).not.toBe(null); // sync by default (worker sims, offline, stills)
+      const g2 = normalizeGraph({ ...g, nodes: [{ ...g.nodes[0], params: { ...g.nodes[0].params, res: '48' } }] });
+      ev.setGraph(g2);
+      ev.asyncSdf = true;
+      let ready = 0;
+      const off = onSdfReady(() => { ready++; });
+      expect(ev.sdf('c')).toBe(null); // baking in the background → reads as missing (no stall)
+      expect(meshSdfAsync(g2, 'oct1', 48)).toBe(null);
+      expect(calls).toEqual([48]); // one bake, not one per lookup
+      release();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ready).toBe(1);
+      const s = ev.sdf('c')!;
+      expect(s.res).toBe(48);
+      expect(sdfAt(s, 0, 0, 0)).toBeLessThan(0);
+      off();
+    } finally {
+      setSdfBaker(null);
+    }
+  });
+});
