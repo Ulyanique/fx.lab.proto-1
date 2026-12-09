@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { defaultParams, normalizeGraph } from '../engine/defs';
 import { BUILTIN_MESHES, MAX_TRIS, bakeSdf, decodeMesh, encodeMesh, meshData, meshSdf, sanitizeMesh, sdfAt, sdfNormal } from '../engine/meshsdf';
-import { collide, quatXYZ, type Collider } from '../engine/sim';
+import { collide, quatXYZ, shapeSdf, type Collider } from '../engine/sim';
 import { SimCore, STRIDE, OFF_POS } from '../engine/simcore';
 import type { Graph } from '../engine/types';
 
@@ -198,5 +198,90 @@ describe('mesh ids and fragments', () => {
     ], links: [], meshes: { [id]: a } });
     expect(Object.keys(extractFragment(g, ['c']).meshes!)).toEqual([id]);
     expect(extractFragment(g, ['d']).meshes).toBeUndefined();
+  });
+});
+
+describe('particle radius and swept collisions', () => {
+  const S = (o: Partial<Collider>): Collider => ({
+    box: false, inside: false, kill: false, cx: 0, cy: 0, cz: 0, hx: 1, hy: 1, hz: 1, bounce: 1, fr: 1, ox: 0, oy: 0, oz: 0, ow: 1, ...o,
+  });
+
+  it('shapeSdf: sphere, box (incl. corners) and mesh', () => {
+    expect(shapeSdf(S({ hx: 1 }), 0, 2, 0)).toBeCloseTo(1);
+    const b = S({ box: true, hx: 1, hy: 0.5, hz: 1 });
+    expect(shapeSdf(b, 0, 0.2, 0)).toBeCloseTo(-0.3);
+    expect(shapeSdf(b, 2, 1.5, 0)).toBeCloseTo(Math.SQRT2);
+    expect(shapeSdf(MC({}), 0, 1.5, 0)).toBeCloseTo(0.5, 2);
+    expect(shapeSdf(MC({ sdf: null }), 0, 0, 0)).toBe(Infinity);
+  });
+
+  it('radius inflates sphere, box and mesh (and shrinks them for Keep: Inside)', () => {
+    let p = one([0, 1.05, 0], [0, -1, 0]);
+    expect(collide(p.pos, p.vel, 0, S({}), 0.2)).toBe(false); // radius factor 0 → point
+    expect(collide(p.pos, p.vel, 0, S({ pr: 0.5 }), 0.2)).toBe(true); // r = 0.1
+    expect(p.pos[1]).toBeCloseTo(1.1, 5);
+    p = one([0.95, 0, 0], [1, 0, 0]);
+    expect(collide(p.pos, p.vel, 0, S({ box: true, inside: true, pr: 1 }), 0.1)).toBe(true);
+    expect(p.pos[0]).toBeCloseTo(0.9, 5);
+    p = one([0.3, 1.05, 0], [0, -1, 0]);
+    expect(collide(p.pos, p.vel, 0, MC({ pr: 1 }), 0.1)).toBe(true);
+    expect(p.pos[1]).toBeCloseTo(1.1, 1);
+    p = one([0, 0.95, 0], [0, 1, 0]);
+    expect(collide(p.pos, p.vel, 0, MC({ inside: true, pr: 1 }), 0.1)).toBe(true);
+    expect(p.pos[1]).toBeCloseTo(0.9, 1);
+  });
+
+  it('a fast particle can no longer tunnel through a thin slab (box) or a mesh', () => {
+    const slab = S({ box: true, hx: 2, hy: 0.05, hz: 2, bounce: 0.5, dt: 1 / 30 });
+    // fell from y = 0.1 to y = −0.3 this step: already below the slab
+    let p = one([0.2, -0.3, 0], [0, -12, 0]);
+    expect(collide(p.pos, p.vel, 0, { ...slab, dt: 0 }, 0)).toBe(false); // without the sweep it passes
+    expect(collide(p.pos, p.vel, 0, slab, 0)).toBe(true);
+    expect(p.pos[1]).toBeCloseTo(0.05, 5); // back on top
+    expect(p.vel[1]).toBeCloseTo(6, 5);
+    // rotated slab, diagonal motion
+    const [ox, oy, oz, ow] = quatXYZ(0, 0, 30);
+    p = one([0.5, -0.5, 0], [-3, -36, 0]); // from (0.6, 0.7), above the plane y = x·tan 30°, to below it
+    expect(collide(p.pos, p.vel, 0, { ...slab, ox, oy, oz, ow }, 0)).toBe(true);
+    expect(p.pos[1] - Math.tan(Math.PI / 6) * p.pos[0]).toBeGreaterThan(0); // on the upper side of the tilted plane
+    // straight through a mesh cube in one step
+    p = one([0.1, -1.5, 0], [0, -90, 0]);
+    expect(collide(p.pos, p.vel, 0, MC({ dt: 1 / 30 }), 0)).toBe(true);
+    expect(p.pos[1]).toBeCloseTo(1, 1);
+    expect(p.vel[1]).toBeGreaterThan(0);
+  });
+
+  it('slow particles and resting contacts are unaffected by the sweep', () => {
+    const slab = S({ box: true, hx: 2, hy: 0.05, hz: 2, bounce: 0, fr: 1, dt: 1 / 30 });
+    const p = one([0, 0.04, 0], [0.3, -0.3, 0]);
+    expect(collide(p.pos, p.vel, 0, slab, 0)).toBe(true);
+    expect(p.pos[1]).toBeCloseTo(0.05, 6);
+    expect(p.pos[0]).toBeCloseTo(0, 6);
+    const below = one([0, -0.3, 0], [0, 1, 0]); // moving up slowly under the slab
+    expect(collide(below.pos, below.vel, 0, slab, 0)).toBe(false);
+  });
+
+  it('in the solver: fast sparks pile up on a thin tilted slab instead of falling through', () => {
+    const g = normalizeGraph({
+      nodes: [
+        { id: 'e', type: 'emitter', x: 0, y: 0, params: { ...defaultParams('emitter'), rate: 0, burst: 400, shape: 'Box', size: 0.4, py: 6, speed: 0, speedVar: 0, life: 6, lifeVar: 0, max: 500 } },
+        { id: 'f', type: 'force', x: 0, y: 0, params: { ...defaultParams('force'), fy: -30 } },
+        { id: 'c', type: 'collider', x: 0, y: 0, params: { ...defaultParams('collider'), shape: 'Box', sx: 3, sy: 0.04, sz: 3, py: 1, rz: 10, bounce: 0, friction: 1 } },
+        { id: 'r', type: 'render', x: 0, y: 0, params: defaultParams('render') },
+        { id: 'o', type: 'output', x: 0, y: 0, params: defaultParams('output') },
+      ],
+      links: [
+        { id: 'l1', from: 'e', to: 'f', port: 'in' }, { id: 'l2', from: 'f', to: 'c', port: 'in' },
+        { id: 'l3', from: 'c', to: 'r', port: 'in' }, { id: 'l4', from: 'r', to: 'o', port: 'in' },
+      ],
+    });
+    const core = new SimCore();
+    core.setGraph(g);
+    for (let t = 0; t < 1; t += 1 / 30) core.advance(1 / 30);
+    const L = core.pack({ cam: [0, 2, 8], fwd: [0, 0, -1] })[0];
+    let below = 0;
+    for (let i = 0; i < L.n; i++) if (L.buf[i * STRIDE + OFF_POS + 1] < 0.7) below++;
+    expect(L.n).toBe(400);
+    expect(below).toBe(0); // falling ~20 m/s → 0.66 per step vs a 0.04 slab
   });
 });

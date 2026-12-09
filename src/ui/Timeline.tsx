@@ -15,6 +15,7 @@ const LS_OPEN = 'fxlab.timeline';
 const liveKeys = (id: string, key: string) => useStore.getState().graph.nodes.find((n) => n.id === id)?.anim?.[key];
 const decimals = (step = 0.01) => Math.min(4, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
 const fmtT = (t: number) => t.toFixed(2);
+const fmtSlope = (s: number) => (Math.abs(s) >= 100 ? s.toFixed(0) : Math.abs(s) >= 1 ? s.toFixed(2) : s.toFixed(3));
 
 // key clipboard: in memory, mirrored to localStorage so it works across tabs (like the node clipboard)
 const LS_CLIP = 'fxlab.keyclip';
@@ -344,6 +345,26 @@ export function Timeline() {
                   const v = parseFloat(e.currentTarget.value.replace(',', '.'));
                   if (Number.isFinite(v) && clampV(active.p, v) !== selKey.v) { snapshot(); editKey(sel[0], { v: clampV(active.p, v) }); }
                 }} /></label>
+              {(() => {
+                // tangent slopes (value units per second): one field while aligned, in/out once broken
+                const hs = handlesOf(active.keys, sel[0]);
+                if (!hs.in && !hs.out) return null;
+                const sl = keySlopes(active.keys, sel[0]);
+                const broken = selKey.ti !== undefined && selKey.to !== undefined && selKey.ti !== selKey.to;
+                const set = (patch: Partial<Key>) => { snapshot(); editKey(sel[0], patch); };
+                const field = (label: string, v: number, manual: boolean, apply: (x: number) => Partial<Key>, tip: string) => (
+                  <label title={tip} className={manual ? '' : 'auto'}>{label}<input key={label + sel[0] + v} defaultValue={fmtSlope(v)} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+                    onBlur={(e) => {
+                      const x = parseFloat(e.currentTarget.value.replace(',', '.'));
+                      if (Number.isFinite(x) && fmtSlope(x) !== fmtSlope(v)) set(apply(Math.max(-MAX_SLOPE, Math.min(MAX_SLOPE, x))));
+                    }} /></label>
+                );
+                const tip = 'Tangent slope, value per second' + (sl.manual ? '' : ' (automatic — type a number to set it)');
+                return broken || (hs.in !== hs.out) ? (<>
+                  {hs.in && field('∠in', sl.ti, selKey.ti !== undefined, (x) => ({ ti: x, to: selKey.to ?? sl.to }), tip)}
+                  {hs.out && field('∠out', sl.to, selKey.to !== undefined, (x) => ({ to: x, ti: selKey.ti ?? sl.ti }), tip)}
+                </>) : field('∠', sl.to, sl.manual, (x) => ({ ti: x, to: x }), tip);
+              })()}
               {(selKey.ti !== undefined || selKey.to !== undefined) && (
                 <button title="Reset the tangent handles to automatic (smooth, no overshoot)" onClick={() => resetTangents(sel[0])}>auto ⟲</button>
               )}

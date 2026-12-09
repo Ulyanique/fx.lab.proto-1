@@ -3,7 +3,7 @@ import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { SHAPES } from './defs';
 import type { Evaluator } from './evaluator';
 import { GpuEmitter, texSide } from './gpuemit';
-import { colliderOf } from './sim';
+import { SWEEP_STEPS, colliderOf } from './sim';
 import { SDF_G, type Sdf } from './meshsdf';
 import { perlin, perm, seedKey } from './noise';
 import { GPU_MAX_PARTICLES, MAX_SUBSTEP, type LayerSpec } from './simcore';
@@ -83,6 +83,7 @@ uniform int uModType[${MAXM}];
 uniform vec4 uModA[${MAXM}];
 uniform vec4 uModB[${MAXM}];
 uniform vec4 uModC[${MAXM}]; // collider orientation (quaternion)
+uniform vec4 uModD[${MAXM}]; // collider: x = particle radius factor
 layout(location = 0) out vec4 oPos;   // xyz position, w age
 layout(location = 1) out vec4 oVel;   // xyz velocity, w life (<0 = dead)
 layout(location = 2) out vec4 oAttr;  // size0, rotation, temperature, seed
@@ -90,12 +91,12 @@ ${PERLIN_GLSL}
 const float TAU = 6.28318530718;
 vec3 qrot(vec4 q, vec3 v) { vec3 t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
 // Collider response — mirror of collide() in sim.ts. a = (center, bounce), b = (half-extents | radius, friction factor), o = orientation
-bool collide(int f, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3 vel) {
+bool collide(int f, vec4 a, vec4 b, vec4 o, float pr, inout vec3 pos, inout vec3 vel) {
   bool box = (f & 1) != 0, inside = (f & 2) != 0;
   vec3 q = pos - a.xyz;
   float bounce = a.w, fr = b.w;
   if (!box) {
-    float r = b.x, l = length(q);
+    float r = inside ? max(0.0, b.x - pr) : b.x + pr, l = length(q);
     if (inside ? l <= r : l >= r) return false;
     vec3 n = l > 1e-6 ? q / l : vec3(0.0, 1.0, 0.0);
     pos = a.xyz + n * r;
@@ -108,7 +109,7 @@ bool collide(int f, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3 vel) {
   // box: local frame
   vec4 oi = vec4(-o.xyz, o.w);
   q = qrot(oi, q);
-  vec3 h = b.xyz, aq = abs(q), sg = vec3(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0, q.z < 0.0 ? -1.0 : 1.0);
+  vec3 h = max(vec3(0.0), b.xyz + (inside ? -pr : pr)), aq = abs(q), sg = vec3(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0, q.z < 0.0 ? -1.0 : 1.0);
   vec3 lv;
   if (!inside) {
     if (aq.x >= h.x || aq.y >= h.y || aq.z >= h.z) return false;
@@ -155,13 +156,13 @@ float sdfAt(vec3 p, int res, int z0) {
   return c0 + (c1 - c0) * f.z + extra;
 }
 // Mesh collider — mirror of collideMesh() in sim.ts. a = (center, bounce), b = (size, res, z0, friction factor), o = orientation
-bool collideMesh(bool inside, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3 vel) {
+bool collideMesh(bool inside, vec4 a, vec4 b, vec4 o, float pr, inout vec3 pos, inout vec3 vel) {
   float s = b.x, bounce = a.w, fr = b.w;
   int res = int(b.y + 0.5), z0 = int(b.z + 0.5);
   if (!(s > 0.0) || res < 4) return false;
   vec4 oi = vec4(-o.xyz, o.w);
   vec3 q = qrot(oi, pos - a.xyz) / s;
-  float d = sdfAt(q, res, z0) * s;
+  float d = sdfAt(q, res, z0) * s + (inside ? pr : -pr);
   if (inside ? d <= 0.0 : d >= 0.0) return false;
   float e = SDF_G / float(res - 1);
   vec3 g = vec3(
@@ -179,6 +180,54 @@ bool collideMesh(bool inside, vec4 a, vec4 b, vec4 o, inout vec3 pos, inout vec3
   pos = a.xyz + qrot(o, q * s);
   vel = qrot(o, lv);
   return true;
+}
+// Signed distance in the collider's local frame — mirror of shapeSdf() in sim.ts
+float shapeSdf(int f, vec4 b, vec3 q) {
+  if ((f & 8) != 0) { int res = int(b.y + 0.5); return res >= 4 && b.x > 0.0 ? sdfAt(q / b.x, res, int(b.z + 0.5)) * b.x : 1e9; }
+  if ((f & 1) == 0) return length(q) - b.x;
+  vec3 d = abs(q) - b.xyz;
+  return length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0);
+}
+// Swept test for fast particles — mirror of sweep() in sim.ts (rewinds pos to the first point inside)
+int sweep(int f, vec4 a, vec4 b, vec4 o, float r, inout vec3 pos, inout vec3 vel) {
+  float thin = (f & 8) != 0 ? (b.y >= 4.0 ? b.x * 2.0 * SDF_G / (b.y - 1.0) : 1e9) : (f & 1) != 0 ? min(b.x, min(b.y, b.z)) + r : b.x + r;
+  vec3 m = vel * uDt;
+  float L = length(m);
+  if (!(L > thin)) return 0;
+  vec4 oi = vec4(-o.xyz, o.w);
+  vec3 s0 = qrot(oi, pos - m - a.xyz), dir = qrot(oi, m) / L;
+  float d = shapeSdf(f, b, s0) - r;
+  if (d <= thin * 0.01) {
+    float e = thin * 0.25;
+    vec3 n = vec3(
+      shapeSdf(f, b, s0 + vec3(e, 0.0, 0.0)) - shapeSdf(f, b, s0 - vec3(e, 0.0, 0.0)),
+      shapeSdf(f, b, s0 + vec3(0.0, e, 0.0)) - shapeSdf(f, b, s0 - vec3(0.0, e, 0.0)),
+      shapeSdf(f, b, s0 + vec3(0.0, 0.0, e)) - shapeSdf(f, b, s0 - vec3(0.0, 0.0, e)));
+    float nl = length(n);
+    if (!(nl > 1e-12)) return 0;
+    n /= nl;
+    float mn = dot(dir, n) * L;
+    if (mn >= 0.0) return 0;
+    pos = a.xyz + qrot(o, s0 + dir * L - n * mn);
+    vec3 lv = qrot(oi, vel);
+    float vn = dot(lv, n);
+    vel = qrot(o, n * (vn < 0.0 ? -vn * a.w : vn) + (lv - n * vn) * b.w);
+    return 2;
+  }
+  float minStep = L / float(${SWEEP_STEPS}), t = 0.0;
+  for (int k = 0; k < ${SWEEP_STEPS}; k++) {
+    float stp = max(d, minStep);
+    t += stp;
+    if (t >= L) return 0;
+    d = shapeSdf(f, b, s0 + dir * t) - r;
+    if (d < 0.0) {
+      float lo = t - stp, hi = t;
+      for (int j = 0; j < 6; j++) { float mid = 0.5 * (lo + hi); if (shapeSdf(f, b, s0 + dir * mid) - r < 0.0) hi = mid; else lo = mid; }
+      pos = a.xyz + qrot(o, s0 + dir * min(L, hi + thin * 0.02));
+      return 1;
+    }
+  }
+  return 0;
 }
 uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 uint rngState;
@@ -284,8 +333,12 @@ void main() {
       }
     } else if (uModType[m] >= ${COLLIDER} && life > 0.0) {
       int f = uModType[m] - ${COLLIDER};
-      bool hit = (f & 8) != 0 ? collideMesh((f & 2) != 0, uModA[m], uModB[m], uModC[m], pos, vel)
-                              : collide(f, uModA[m], uModB[m], uModC[m], pos, vel);
+      vec4 b = uModB[m];
+      if ((f & 8) != 0 && int(b.y + 0.5) < 4) continue; // missing mesh
+      float pr = max(0.0, uModD[m].x * A.x);
+      int sw = (f & 2) == 0 ? sweep(f, uModA[m], b, uModC[m], pr, pos, vel) : 0;
+      bool hit = sw == 2 || ((f & 8) != 0 ? collideMesh((f & 2) != 0, uModA[m], b, uModC[m], pr, pos, vel)
+                                          : collide(f, uModA[m], b, uModC[m], pr, pos, vel));
       if (hit && (f & 4) != 0) life = -1.0;
     }
   }
@@ -460,6 +513,7 @@ export class GpuSim {
         uModA: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
         uModB: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
         uModC: u(Array.from({ length: MAXM }, () => new THREE.Vector4(0, 0, 0, 1))),
+        uModD: u(Array.from({ length: MAXM }, () => new THREE.Vector4())),
       },
       depthTest: false,
       depthWrite: false,
@@ -549,7 +603,7 @@ export class GpuSim {
     u.uSpin.value = N('spin'); u.uRandRot.value = N('randRot');
 
     const types = u.uModType.value as number[], A = u.uModA.value as THREE.Vector4[], B = u.uModB.value as THREE.Vector4[];
-    const Cq = u.uModC.value as THREE.Vector4[];
+    const Cq = u.uModC.value as THREE.Vector4[], Dm = u.uModD.value as THREE.Vector4[];
     const sdfs: Sdf[] = [], slot: (Sdf | null)[] = new Array(MAXM).fill(null);
     let m = 0;
     for (let k = 1; k < this.spec.chain.length && m < MAXM; k++) {
@@ -582,6 +636,7 @@ export class GpuSim {
             else B[m].set(c.hx, 0, 0, c.fr);
           } else B[m].set(c.hx, c.hy, c.hz, c.fr);
           Cq[m].set(c.ox, c.oy, c.oz, c.ow);
+          Dm[m].set(c.pr ?? 0, 0, 0, 0);
           break;
         }
       }
