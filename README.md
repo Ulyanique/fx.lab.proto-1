@@ -4,6 +4,12 @@ A browser node-graph editor for real-time particle effects such as fire, smoke, 
 
 Connect **Emitter → Modifiers → Render → Output** nodes, wire animated **Value** nodes (time, sine, noise, envelope, math, remap) into any numeric parameter, and see the result update live in a viewport with HDR bloom.
 
+<p align="center">
+  <img src="docs/molten-knot.gif" width="480" alt="Molten Knot preset: sparks pouring over a turning torus-knot mesh collider" />
+  <img src="docs/ember-jar.gif" width="480" alt="Ember Jar preset: embers filling a glass sphere, kept apart by the Separation modifier" />
+</p>
+<p align="center"><sub><i>Molten Knot</i> (mesh collider) and <i>Ember Jar</i> (Separation): built-in presets, 480×270 at 15 fps. Frames come from the built-in offline renderer (PNG sequence, film grain off) and are encoded with <a href="https://github.com/mattdesl/gifenc">gifenc</a>.</sub></p>
+
 ## Quick start
 
 ```bash
