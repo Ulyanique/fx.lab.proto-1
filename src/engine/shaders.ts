@@ -1,3 +1,5 @@
+import { VOL_LOOKUP } from './volshadow';
+
 export const PARTICLE_VERT = /* glsl */ `
 attribute vec3 iPos;
 attribute vec3 iVel;
@@ -5,6 +7,7 @@ attribute vec4 iData;
 attribute float iTemp;
 uniform float uOrient;
 uniform float uStretch;
+uniform vec2 uGrow; // heat-haze pass: size ×, lift (in sizes); (1, 0) otherwise
 varying vec2 vUv;
 varying vec4 vData;
 varying float vTemp;
@@ -13,7 +16,8 @@ varying float vDepth;
 
 void main() {
   vec2 c = position.xy;
-  float size = iData.x;
+  float size = iData.x * uGrow.x;
+  vec3 P = iPos + vec3(0.0, size * uGrow.y, 0.0);
   float rot = iData.y;
   float cs = cos(rot), sn = sin(rot);
   vec2 rc = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs);
@@ -21,7 +25,7 @@ void main() {
   vec3 U = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
   vec3 w;
   if (uOrient > 0.5) {
-    w = iPos + vec3(rc.x, 0.0, rc.y) * size;
+    w = P + vec3(rc.x, 0.0, rc.y) * size;
   } else if (uStretch > 0.0001) {
     vec3 vv = (viewMatrix * vec4(iVel, 0.0)).xyz;
     float spd = length(iVel);
@@ -31,9 +35,9 @@ void main() {
     float len = size + uStretch * spd * proj * 0.2;
     vec3 dirW = R * dir.x + U * dir.y;
     vec3 perpW = R * (-dir.y) + U * dir.x;
-    w = iPos + dirW * c.x * len + perpW * c.y * size;
+    w = P + dirW * c.x * len + perpW * c.y * size;
   } else {
-    w = iPos + (R * rc.x + U * rc.y) * size;
+    w = P + (R * rc.x + U * rc.y) * size;
   }
   vUv = c;
   vData = iData;
@@ -81,8 +85,9 @@ export const PARTICLE_FRAG = /* glsl */ `
 uniform sampler2D uNoise;
 uniform sampler2D uRamp;
 uniform float uType, uRampSrc, uOpacity, uIntensity, uHdr, uAdditive;
-uniform float uFadeIn, uFadeOut, uErode, uDetail, uWarp, uScale, uLit, uEmissive, uSoft, uTime, uOrient;
+uniform float uFadeIn, uFadeOut, uErode, uDetail, uWarp, uScale, uLit, uEmissive, uSoft, uTime, uOrient, uScatter;
 uniform vec3 uSunDir, uSunColor, uAmb;
+${VOL_LOOKUP}
 uniform vec3 uLP[3];
 uniform vec3 uLC[3];
 varying vec2 vUv;
@@ -105,10 +110,21 @@ vec2 rot2(vec2 v, float a) {
   return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
 }
 
-vec3 shade(vec3 nW) {
+// Henyey-Greenstein phase × 4π (1 for g = 0): forward scattering makes backlit smoke glow at its rim
+float phaseHG(float c, float g) {
+  float g2 = g * g;
+  return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5);
+}
+
+vec3 shade(vec3 nW, vec3 ps) {
   vec3 L = normalize(uSunDir);
   float wr = clamp((dot(nW, L) + 0.5) / 1.5, 0.0, 1.0);
-  vec3 light = uAmb + uSunColor * wr;
+  // sun light reaching this point through the volume (opacity shadow map); a softer second term stands in for
+  // multiple scattering, so the shadowed core stays deep but never pitch black
+  float T = exp(-volTau(ps));
+  float Tms = mix(T, pow(T, 0.25), 0.45);
+  float ph = phaseHG(dot(normalize(vWorld - cameraPosition), L), uScatter);
+  vec3 light = uAmb * (0.6 + 0.4 * sqrt(T)) + uSunColor * Tms * mix(wr, ph, 0.5);
   for (int i = 0; i < 3; i++) {
     vec3 tl = uLP[i] - vWorld;
     float d2 = dot(tl, tl);
@@ -170,7 +186,9 @@ void main() {
       float nz = sqrt(max(1.0 - dot(p, p) * 0.72, 0.05));
       vec3 nl = normalize(vec3(rot2(nxy, vData.y), nz));
       vec3 nW = uOrient > 0.5 ? normalize(vec3(nl.x, nl.z, nl.y)) : nl * mat3(viewMatrix);
-      vec3 light = mix(vec3(1.0), shade(nW), uLit);
+      // shadow lookup on the visible surface of the puff (a sphere impostor), not its centre plane
+      vec3 ps = vWorld + (uOrient > 0.5 ? vec3(0.0, 1.0, 0.0) : normalize(cameraPosition - vWorld)) * vData.x * sqrt(max(1.0 - r2, 0.0)) * 0.75;
+      vec3 light = mix(vec3(1.0), shade(nW, ps), uLit);
       float occ = mix(0.62, 1.0, h);
       vec3 alb = rampAt(uRampSrc > 0.5 ? vTemp : age) * uIntensity * occ;
       vec3 emit = heatColor(vTemp) * vTemp * vTemp * vTemp * uEmissive * (0.4 + 0.6 * h);
@@ -226,6 +244,46 @@ void main() {
 
   rgb = min(rgb, vec3(80.0));
   gl_FragColor = vec4(rgb, a * (1.0 - uAdditive));
+}
+`;
+
+/**
+ * Heat haze, pass 1: hot particles splat a refraction *strength* into a half-res buffer — a soft blob, grown and
+ * lifted like the hot air above a flame, weaker with distance. The ripple itself comes from one coherent noise
+ * field in the composite, so overlapping particles never add up to a smear.
+ */
+export const HAZE_FRAG = /* glsl */ `
+uniform float uFadeIn, uFadeOut, uHaze, uOpacity;
+varying vec2 vUv;
+varying vec4 vData;
+varying float vTemp;
+varying vec3 vWorld;
+varying float vDepth;
+void main() {
+  float r2 = dot(vUv, vUv);
+  if (r2 > 1.0) discard;
+  float age = vData.z;
+  float fade = smoothstep(0.0, max(uFadeIn, 0.001), age) * (1.0 - smoothstep(1.0 - uFadeOut, 1.0, age));
+  float shape = (1.0 - r2) * (1.0 - r2) * fade * uOpacity * clamp(vTemp * 1.5, 0.0, 1.0);
+  gl_FragColor = vec4(shape * uHaze * 0.35, 0.0, 0.0, 1.0);
+}
+`;
+
+/**
+ * Heat haze, pass 2: displace the frame along a zero-mean noise gradient that rises over time, scaled by the
+ * saturated strength (1 − e^−s), at most ~0.6% of the frame height.
+ */
+export const HAZE_COMPOSITE_FRAG = /* glsl */ `
+uniform sampler2D tDiffuse;
+uniform sampler2D tHaze;
+uniform sampler2D uNoise;
+uniform float uTime, uAspect;
+varying vec2 vUv;
+void main() {
+  float s = 1.0 - exp(-texture2D(tHaze, vUv).r);
+  vec2 q = vec2(vUv.x * uAspect, vUv.y) * 2.2 - vec2(0.0, uTime * 0.35);
+  vec2 n = (texture2D(uNoise, q).rg - 0.5) + (texture2D(uNoise, q * 2.7 + vec2(0.31, -uTime * 0.4)).rg - 0.5) * 0.5;
+  gl_FragColor = texture2D(tDiffuse, clamp(vUv + n * s * 0.012, vec2(0.0), vec2(1.0)));
 }
 `;
 

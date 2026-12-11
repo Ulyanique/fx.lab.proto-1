@@ -44,7 +44,7 @@ const smokeRender = (o: P = {}): P => ({
   erode: 0.55, detail: 1.1, warp: 0.6, scale: 1, lit: 1, emissive: 0, soft: 0.3, order: 0, ...o,
 });
 const fireRender = (o: P = {}): P => ({
-  type: 'Fire', ramp: FIRE, rampSrc: 'Heat', intensity: 0.9, hdr: 0.8, opacity: 1, additive: 0.9, fadeIn: 0.08, fadeOut: 0.55,
+  type: 'Fire', ramp: FIRE, rampSrc: 'Blackbody', kelvin: 1800, haze: 0.6, intensity: 0.9, hdr: 0.8, opacity: 1, additive: 0.9, fadeIn: 0.08, fadeOut: 0.55,
   erode: 0.5, detail: 1.0, warp: 0.55, scale: 1, soft: 0.12, order: 3, ...o,
 });
 const sparkRender = (o: P = {}): P => ({
@@ -103,7 +103,7 @@ const explosion = build('Explosion',
       ['fb', 'buoyancy', { lift: 2.5, base: 0 }],
       ['ft', 'turbulence', { strength: 3, scale: 0.5, speed: 0.6, detail: 0.6, ageBias: 0.3 }],
       ['fs', 'size', { start: 1, end: 1.9, curve: 0.5 }],
-      ['fr', 'render', fireRender({ intensity: 0.85, hdr: 0.8, additive: 0.85, fadeIn: 0.04, erode: 0.8, detail: 1.3, warp: 0.7, soft: 0.25 })],
+      ['fr', 'render', fireRender({ kelvin: 2200, haze: 0.4, intensity: 0.85, hdr: 0.8, additive: 0.85, fadeIn: 0.04, erode: 0.8, detail: 1.3, warp: 0.7, soft: 0.25 })],
     ] },
     { y: 100, items: [
       ['be', 'emitter', { shape: 'Hemisphere', size: 0.6, py: 0.3, rate: 0, burst: 260, delay: 0.04, life: 7, lifeVar: 0.3, dirMode: 'Radial', speed: 5, speedVar: 0.6, spread: 20, psize: 1.5, psizeVar: 0.4, temp: 0.9, tempVar: 0.2, cooling: 0.8, spin: 0.15, max: 1200, seed: 7 }],
@@ -169,7 +169,7 @@ const oilFire = build('Oil Fire / Plume',
       ['fb', 'buoyancy', { lift: 4.5, base: 0.8 }],
       ['fd', 'drag', { amount: 0.8 }],
       ['fs', 'size', { start: 1, end: 0.3, curve: 0.9 }],
-      ['fr', 'render', fireRender({ intensity: 0.7, hdr: 0.7, additive: 0.9, fadeIn: 0.1, soft: 0.1 })],
+      ['fr', 'render', fireRender({ kelvin: 1600, haze: 1, intensity: 0.7, hdr: 0.7, additive: 0.9, fadeIn: 0.1, soft: 0.1 })],
     ] },
     { y: 50, items: [
       ['pe', 'emitter', { shape: 'Disc', size: 0.35, py: 0.9, rate: 55, life: 9, lifeVar: 0.3, speed: 2.2, speedVar: 0.3, spread: 8, psize: 0.8, psizeVar: 0.35, temp: 0.5, cooling: 0.5, spin: 0.1, max: 2500 }],

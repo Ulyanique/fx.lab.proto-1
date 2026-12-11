@@ -10,9 +10,11 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { DEFS, RENDER_TYPES, defaultParams } from './defs';
 import { Evaluator } from './evaluator';
 import { getNoiseTile } from './noise';
-import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT } from './shaders';
+import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT, HAZE_COMPOSITE_FRAG, HAZE_FRAG } from './shaders';
 import { GpuSim, gpuSimSupported } from './gpusim';
 import { GpuSorter } from './gpusort';
+import { blackbodyRamp } from './blackbody';
+import { VOL_SPLAT_FRAG, VolumeShadow, receiveVolumeShadow, type VolBounds } from './volshadow';
 import { SimClient, type SimFrame } from './simclient';
 import { MAX_ADVANCE, MAX_LIGHTS, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
 import { buildZip, type ZipEntry } from '../utils/zip';
@@ -116,6 +118,12 @@ function buildRamp(stops: RampStop[]): Uint16Array {
   return out;
 }
 
+const toHalf = (f: Float32Array) => Uint16Array.from(f, (v) => THREE.DataUtils.toHalfFloat(v));
+
+const TONE_MAPS: Record<string, THREE.ToneMapping> = {
+  ACES: THREE.ACESFilmicToneMapping, AgX: THREE.AgXToneMapping, Neutral: THREE.NeutralToneMapping,
+};
+
 type Shared = Record<string, THREE.IUniform>;
 
 /**
@@ -131,6 +139,15 @@ class Layer {
   mesh: THREE.Mesh;
   geo: THREE.InstancedBufferGeometry;
   mat: THREE.ShaderMaterial;
+  /** splat into the volume shadow map (smoke / debris casters; see volshadow.ts) */
+  volMesh: THREE.Mesh;
+  volMat: THREE.ShaderMaterial;
+  /** casts a volume shadow this frame */
+  casts = false;
+  /** heat-haze splat (Fire / Glow layers with Heat Haze > 0) */
+  hazeMesh: THREE.Mesh;
+  hazeMat: THREE.ShaderMaterial;
+  hazes = false;
   rampTex: THREE.DataTexture;
   rampKey = '';
   n = 0;
@@ -181,7 +198,8 @@ class Layer {
         uRamp: { value: this.rampTex },
         uType: f(0), uRampSrc: f(0), uOpacity: f(1), uIntensity: f(1), uHdr: f(0), uAdditive: f(0),
         uFadeIn: f(0.1), uFadeOut: f(0.5), uErode: f(0.5), uDetail: f(1), uWarp: f(0.5), uScale: f(1),
-        uLit: f(1), uEmissive: f(0), uSoft: f(0), uOrient: f(0), uStretch: f(0),
+        uLit: f(1), uEmissive: f(0), uSoft: f(0), uOrient: f(0), uStretch: f(0), uScatter: f(0.35),
+        uGrow: { value: new THREE.Vector2(1, 0) },
       },
       transparent: true,
       depthWrite: false,
@@ -195,6 +213,47 @@ class Layer {
     });
     this.mesh = new THREE.Mesh(g, this.mat);
     this.mesh.frustumCulled = false;
+
+    const mu = this.mat.uniforms;
+    const pick = (...k: string[]) => Object.fromEntries(k.map((x) => [x, mu[x]]));
+    this.volMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: this.gpu ? PARTICLE_VERT_GPU : PARTICLE_VERT,
+      fragmentShader: VOL_SPLAT_FRAG,
+      // the same uniform objects as the visible material, so both always agree (no sorting needed: additive)
+      uniforms: {
+        ...pick('uNoise', 'uVolMat', 'uVolRange', 'uType', 'uOpacity', 'uFadeIn', 'uFadeOut', 'uErode', 'uDetail', 'uScale', 'uSoft', 'uOrient', 'uStretch', 'uGrow'),
+        ...(this.gpu ? { ...pick('tPos', 'tVel', 'tAttr', 'tOrder', 'uTexW', 'uSOL'), uSortW: f(0) } : {}),
+        uShadow: f(1),
+      },
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor,
+    });
+    this.volMesh = new THREE.Mesh(g, this.volMat);
+    this.volMesh.frustumCulled = false;
+
+    this.hazeMat = new THREE.ShaderMaterial({
+      vertexShader: this.gpu ? PARTICLE_VERT_GPU : PARTICLE_VERT,
+      fragmentShader: HAZE_FRAG,
+      uniforms: {
+        ...pick('uOpacity', 'uFadeIn', 'uFadeOut', 'uOrient', 'uStretch'),
+        ...(this.gpu ? { ...pick('tPos', 'tVel', 'tAttr', 'tOrder', 'uTexW', 'uSOL'), uSortW: f(0) } : {}),
+        uGrow: { value: new THREE.Vector2(1.8, 0.7) },
+        uHaze: f(0),
+      },
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneFactor,
+    });
+    this.hazeMesh = new THREE.Mesh(g, this.hazeMat);
+    this.hazeMesh.frustumCulled = false;
   }
 
   updateParams(ev: Evaluator) {
@@ -202,7 +261,8 @@ class Layer {
     const N = (k: string) => ev.num(id, k);
     u.uType.value = Math.max(0, RENDER_TYPES.indexOf(ev.str(id, 'type')));
     u.uOrient.value = ev.str(id, 'orient') === 'Ground' ? 1 : 0;
-    u.uRampSrc.value = ev.str(id, 'rampSrc') === 'Heat' ? 1 : 0;
+    const src = ev.str(id, 'rampSrc');
+    u.uRampSrc.value = src === 'Heat' || src === 'Blackbody' ? 1 : 0;
     u.uOpacity.value = N('opacity');
     u.uIntensity.value = N('intensity');
     u.uHdr.value = N('hdr');
@@ -217,6 +277,15 @@ class Layer {
     u.uEmissive.value = N('emissive');
     u.uSoft.value = N('soft');
     u.uStretch.value = ev.str(id, 'type') === 'Spark' ? N('stretch') : 0;
+    const type = ev.str(id, 'type'), lit = type === 'Smoke' || type === 'Debris';
+    u.uScatter.value = lit ? N('scatter') : 0;
+    this.volMat.uniforms.uShadow.value = lit ? N('shadow') : 0;
+    this.casts = lit && N('shadow') > 0 && N('opacity') > 0 && this.n > 0;
+    this.volMesh.visible = this.casts;
+    const haze = type === 'Fire' || type === 'Glow' ? N('haze') : 0;
+    this.hazeMat.uniforms.uHaze.value = haze;
+    this.hazes = haze > 0 && N('opacity') > 0 && this.n > 0;
+    this.hazeMesh.visible = this.hazes;
     this.mesh.renderOrder = 10 + N('order');
     if (this.gpu) {
       const [p, v, a] = this.gpu.textures;
@@ -224,11 +293,14 @@ class Layer {
       this.gpu.sizeOverLife(ev, this.sol);
       this.sorted = N('additive') < 0.99; // same rule as the CPU path
     }
+    // Blackbody replaces the colour ramp with incandescence up to Peak Kelvin (blackbody.ts)
+    const bb = src === 'Blackbody';
     const ramp = ev.param(id, 'ramp') as RampStop[];
-    const key = JSON.stringify(ramp);
+    const kelvin = Math.round(N('kelvin') / 10) * 10;
+    const key = bb ? 'bb' + kelvin : JSON.stringify(ramp);
     if (key !== this.rampKey) {
       this.rampKey = key;
-      this.rampTex.image.data = buildRamp(Array.isArray(ramp) ? ramp : []) as any;
+      this.rampTex.image.data = (bb ? toHalf(blackbodyRamp(kelvin)) : buildRamp(Array.isArray(ramp) ? ramp : [])) as any;
       this.rampTex.needsUpdate = true;
     }
   }
@@ -274,6 +346,31 @@ class Layer {
     u.uSortW.value = this.sorter.side;
   }
 
+  /**
+   * Grow `b` by this layer's extent. CPU layers: exact (positions ± size). GPU layers keep their state in textures,
+   * so they use a generous box above the emitter instead.
+   */
+  growBounds(b: VolBounds, ev: Evaluator) {
+    if (this.gpu) {
+      const e = this.gpu.spec.chain[0].id;
+      const x = ev.num(e, 'px'), y = ev.num(e, 'py'), z = ev.num(e, 'pz');
+      b.min.min(new THREE.Vector3(x - 6, Math.min(0, y - 2), z - 6));
+      b.max.max(new THREE.Vector3(x + 6, y + 12, z + 6));
+      return;
+    }
+    const a = this.ib.array as Float32Array;
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    for (let i = 0, o = 0; i < this.n; i++, o += STRIDE) {
+      const s = a[o + OFF_DATA], x = a[o + OFF_POS], y = a[o + OFF_POS + 1], z = a[o + OFF_POS + 2];
+      if (x - s < x0) x0 = x - s; if (x + s > x1) x1 = x + s;
+      if (y - s < y0) y0 = y - s; if (y + s > y1) y1 = y + s;
+      if (z - s < z0) z0 = z - s; if (z + s > z1) z1 = z + s;
+    }
+    if (x0 > x1) return;
+    b.min.min(new THREE.Vector3(x0, y0, z0));
+    b.max.max(new THREE.Vector3(x1, y1, z1));
+  }
+
   reset() {
     if (this.gpu) { this.gpu.reset(); this.n = 0; }
     else this.install(new Float32Array(this.cap * STRIDE), 0);
@@ -282,6 +379,8 @@ class Layer {
   dispose() {
     this.geo.dispose();
     this.mat.dispose();
+    this.volMat.dispose();
+    this.hazeMat.dispose();
     this.rampTex.dispose();
     this.gpu?.dispose();
     this.sorter?.dispose();
@@ -357,6 +456,11 @@ export class Stage {
   private sunL: THREE.DirectionalLight;
   private pts: THREE.PointLight[] = [];
   private ground: THREE.Mesh;
+  private vol = new VolumeShadow();
+  private hazeScene = new THREE.Scene();
+  private hazeRT = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: false });
+  private hazePass: ShaderPass;
+  private volBox: VolBounds = { min: new THREE.Vector3(), max: new THREE.Vector3() };
   /** visible Collider nodes (display ≠ Hidden), by node id */
   private colliders = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>>();
   private colliderGeo = { Sphere: new THREE.SphereGeometry(1, 48, 24), SphereWire: new THREE.SphereGeometry(1, 20, 10), Box: new THREE.BoxGeometry(1, 1, 1) };
@@ -449,11 +553,20 @@ export class Stage {
       uAmb: { value: new THREE.Vector3() },
       uLP: { value: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()] },
       uLC: { value: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()] },
+      ...this.vol.uniforms,
     };
+    receiveVolumeShadow(this.groundMat, this.vol.uniforms);
 
     const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 });
     this.composer = new EffectComposer(this.renderer, rt);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.hazePass = new ShaderPass({ uniforms: { tDiffuse: { value: null }, tHaze: { value: null }, uNoise: { value: null }, uTime: { value: 0 }, uAspect: { value: 1 } }, vertexShader: FILM_VERT, fragmentShader: HAZE_COMPOSITE_FRAG });
+    // ShaderPass clones its uniforms (dropping render-target textures): set the shared ones afterwards
+    this.hazePass.uniforms.tHaze.value = this.hazeRT.texture;
+    this.hazePass.uniforms.uNoise = this.shared.uNoise;
+    this.hazePass.uniforms.uTime = this.shared.uTime;
+    this.hazePass.enabled = false;
+    this.composer.addPass(this.hazePass);
     this.bloom = new UnrealBloomPass(new THREE.Vector2(w, h), 0.7, 0.7, 0.8);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
@@ -634,8 +747,10 @@ export class Stage {
     for (const spec of layers) {
       let L = this.layers.get(spec.id);
       if (!L || L.sig !== spec.sig) {
-        if (L) { this.scene.remove(L.mesh); L.dispose(); }
+        if (L) { this.scene.remove(L.mesh); this.vol.scene.remove(L.volMesh); this.hazeScene.remove(L.hazeMesh); L.dispose(); }
         L = new Layer(spec, this.shared, this.renderer);
+        this.vol.scene.add(L.volMesh);
+        this.hazeScene.add(L.hazeMesh);
         L.gpu?.startAt(this.t); // like new CPU layers: start empty at the current time
         this.layers.set(spec.id, L);
         this.scene.add(L.mesh);
@@ -643,7 +758,7 @@ export class Stage {
       keep.add(spec.id);
     }
     for (const [id, L] of this.layers) {
-      if (!keep.has(id)) { this.scene.remove(L.mesh); L.dispose(); this.layers.delete(id); this.rt.counts.delete(id); }
+      if (!keep.has(id)) { this.scene.remove(L.mesh); this.vol.scene.remove(L.volMesh); this.hazeScene.remove(L.hazeMesh); L.dispose(); this.layers.delete(id); this.rt.counts.delete(id); }
     }
     this.lightIds = lights;
     this.dirty = false;
@@ -671,6 +786,7 @@ export class Stage {
 
   private applyScene() {
     this.renderer.toneMappingExposure = this.O('exposure');
+    this.renderer.toneMapping = TONE_MAPS[this.OS('toneMap')] ?? THREE.ACESFilmicToneMapping;
     this.bloom.strength = this.O('bloom');
     this.bloom.radius = this.O('bloomRadius');
     this.bloom.threshold = this.O('bloomThreshold');
@@ -744,6 +860,7 @@ export class Stage {
       let m = this.colliders.get(n.id);
       if (!m) {
         m = new THREE.Mesh(this.colliderGeo.Sphere, new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0 }));
+        receiveVolumeShadow(m.material, this.vol.uniforms);
         m.renderOrder = 0;
         this.colliders.set(n.id, m);
         this.scene.add(m);
@@ -840,8 +957,52 @@ export class Stage {
     }
     this.rt.total = total;
     for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') this.rt.values.set(n.id, ev.value(n.id));
+    this.renderVolumeShadow();
+    this.renderHaze();
     this.film.uniforms.uTime.value = filmTime;
     this.composer.render();
+  }
+
+  /** Splat smoke/debris into the sun's opacity shadow map (skipped when nothing casts or the sun is off). */
+  private renderVolumeShadow() {
+    const b = this.volBox;
+    b.min.set(Infinity, Infinity, Infinity);
+    b.max.set(-Infinity, -Infinity, -Infinity);
+    let any = false;
+    for (const L of this.layers.values()) if (L.casts) { L.growBounds(b, this.ev); any = true; }
+    any &&= b.min.x <= b.max.x && this.O('sun') > 0;
+    if (any) {
+      // keep the map's footprint sane when a few particles fly far away
+      const c = b.min.clone().add(b.max).multiplyScalar(0.5);
+      b.min.max(c.clone().subScalar(30)); b.max.min(c.clone().addScalar(30));
+      // include the ground under the casters and where their shadow falls (top corners projected along the sun)
+      const L = this.shared.uSunDir.value as THREE.Vector3, k = Math.min(b.max.y / Math.max(L.y, 0.2), 40);
+      const sx = -L.x * k, sz = -L.z * k;
+      b.min.x = Math.min(b.min.x, b.min.x + sx); b.max.x = Math.max(b.max.x, b.max.x + sx);
+      b.min.z = Math.min(b.min.z, b.min.z + sz); b.max.z = Math.max(b.max.z, b.max.z + sz);
+      b.min.y = Math.min(b.min.y, 0);
+    }
+    this.vol.render(this.renderer, this.shared.uSunDir.value as THREE.Vector3, any ? b : null);
+  }
+
+  /** Heat haze: splat refraction offsets of hot layers into a half-res buffer; the composite pass is on only then. */
+  private hazeSize = new THREE.Vector2();
+  private renderHaze() {
+    let any = false;
+    for (const L of this.layers.values()) any ||= L.hazes;
+    this.hazePass.enabled = any;
+    if (!any) return;
+    const r = this.renderer, s = r.getDrawingBufferSize(this.hazeSize);
+    const w = Math.max(1, s.x >> 1), h = Math.max(1, s.y >> 1);
+    if (this.hazeRT.width !== w || this.hazeRT.height !== h) this.hazeRT.setSize(w, h);
+    this.hazePass.uniforms.uAspect.value = s.x / Math.max(1, s.y);
+    const prev = r.getRenderTarget(), col = r.getClearColor(new THREE.Color()), a = r.getClearAlpha();
+    r.setRenderTarget(this.hazeRT);
+    r.setClearColor(0x000000, 0);
+    r.clear(true, false, false);
+    r.render(this.hazeScene, this.camera);
+    r.setRenderTarget(prev);
+    r.setClearColor(col, a);
   }
 
   get rendering() { return this.offline; }
@@ -1000,6 +1161,8 @@ export class Stage {
     this.sim.dispose();
     this.ro.disconnect();
     this.layers.forEach((l) => l.dispose());
+    this.vol.dispose();
+    this.hazeRT.dispose();
     this.colliders.forEach((m) => m.material.dispose());
     this.domainGeo.dispose();
     this.domainMat.dispose();
