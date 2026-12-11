@@ -8,7 +8,7 @@ Connect **Emitter → Modifiers → Render → Output** nodes, wire animated **V
   <img src="docs/molten-knot.gif" width="480" alt="Molten Knot preset: sparks pouring over a turning torus-knot mesh collider" />
   <img src="docs/ember-jar.gif" width="480" alt="Ember Jar preset: embers filling a glass sphere, kept apart by the Separation modifier" />
 </p>
-<p align="center"><sub><i>Molten Knot</i> (mesh collider) and <i>Ember Jar</i> (Separation): built-in presets, 480×270 at 15 fps. Frames come from the built-in offline renderer (PNG sequence, film grain off) and are encoded with <a href="https://github.com/mattdesl/gifenc">gifenc</a>.</sub></p>
+<p align="center"><sub><i>Molten Knot</i> (mesh collider) and <i>Ember Jar</i> (Separation): built-in presets, 480×270 at 15 fps. Frames come from the built-in offline renderer (PNG sequence, film grain off) and are encoded with <a href="https://github.com/mattdesl/gifenc">gifenc</a>. The <code>RENDER</code> dialog now exports GIFs like these directly (Animated GIF).</sub></p>
 
 ## Quick start
 
@@ -48,7 +48,7 @@ The production build uses `vite-plugin-singlefile`, so `dist/index.html` is one 
 | Presets | `PRESETS` opens the built-in examples and your saved effects as cards with thumbnails. Thumbnails are rendered in the background the first time and cached; an edited effect gets a new one |
 | Save to library | `SAVE` or `Ctrl/⌘+S` (stored in `localStorage`) |
 | Record video | `● REC` in the viewport. If Output › Loop is set, the effect restarts and exactly one loop is recorded, then saved automatically. Otherwise it records until you press `■` (2 min max). Saves WebM (VP9/VP8), or MP4 in Safari |
-| Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) or a PNG sequence in a `.zip`, from viewport size up to 4K or vertical 1080×1920, at 24–60 fps. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
+| Offline render | `RENDER` in the viewport: WebM (VP9/VP8/AV1), MP4 (H.264/HEVC/AV1) a PNG sequence in a `.zip`, or an **Animated GIF**. Video and PNG go from viewport size up to 4K or vertical 1080×1920 at 24–60 fps. GIFs are 320–800 px wide in the viewport's aspect, at 10–30 fps, loop forever, use one 256-colour palette per frame, and have an optional ordered dither (on by default) so soft glows don't band. Film grain is off for GIFs unless you tick it, because it makes them several times larger. Uses a fixed time step per frame, so the output is frame-exact and smooth however fast your machine is |
 | Collider | *Modifier › Collider*: a sphere, box or **mesh** that particles bounce off (`Keep: Outside`) or stay inside (`Keep: Inside`, a container), with Bounce, Friction and Kill On Hit. Boxes and meshes can be rotated (Rot X/Y/Z, Euler XYZ). `Particle Radius ×` treats each particle as a sphere of that multiple of its size (0 = points), so big particles rest on the surface instead of sinking halfway in. Fast particles are swept along their path, so they don't tunnel through thin walls. See [Mesh colliders](#mesh-colliders). Position, size and rotation can be wired or keyframed. It's drawn in the scene (`Display`: Solid / Wire / Hidden) and works the same on CPU and GPU. See the *Spark Shower* and *Molten Knot* presets |
 | Separation | *Modifier › Separation*: soft particle–particle collisions, so particles push each other apart instead of collapsing into a point. Poured into a container they fill it like a liquid; dense clouds stay evenly spread. Works the same on CPU and GPU. See [Separation](#separation) and the *Ember Jar* preset |
 | Snapshot | `PNG` in the viewport |
@@ -131,7 +131,7 @@ The player plays `.fx.json` effects on any page without the editor: no React and
 - **Without the custom element:** `new FXPlayer.FxPlayer(div, opts).load(src)`.
 - Imported effects go through the same check-and-repair as the editor's import.
 - Players stop rendering while scrolled out of view.
-- The offline renderer (mediabunny) is left out of this build.
+- The offline renderer (mediabunny, gifenc) is left out of this build.
 - The editor's **HTML** button uses the same player build. It's embedded gzipped into the editor bundle (`virtual:fxplayer-bundle`, `tools/fxplayer-bundle.ts`, about +230 KB) and inflated with `DecompressionStream` on export.
 - Demo with every preset, in dev: <http://localhost:5173/player.html>.
 

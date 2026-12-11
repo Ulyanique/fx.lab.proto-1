@@ -9,3 +9,4 @@ export const Mp4OutputFormat = off;
 export const WebMOutputFormat = off;
 export const BufferTarget = off;
 export const CanvasSource = off;
+export const GifWriter = off;

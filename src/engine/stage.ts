@@ -54,7 +54,7 @@ export interface RecordOptions {
   maxSeconds?: number;
 }
 
-export type OfflineFormat = 'webm' | 'mp4' | 'png';
+export type OfflineFormat = 'webm' | 'mp4' | 'png' | 'gif';
 export interface OfflineOptions {
   width: number;
   height: number;
@@ -63,6 +63,10 @@ export interface OfflineOptions {
   duration: number;
   format: OfflineFormat;
   quality?: 'medium' | 'high' | 'very-high';
+  /** GIF only: ordered-dither strength, 0…255 levels (0 = off) */
+  dither?: number;
+  /** film grain on (default) — off for GIFs keeps them several times smaller */
+  grain?: boolean;
   onProgress?: (done: number, total: number) => void;
   signal?: AbortSignal;
 }
@@ -75,7 +79,7 @@ const VIDEO_CODECS: Record<'webm' | 'mp4', ('vp9' | 'vp8' | 'av1' | 'avc' | 'hev
 
 /** Which container formats this browser can encode at the given size (WebCodecs). */
 export async function supportedFormats(width: number, height: number): Promise<Record<OfflineFormat, string | null>> {
-  const res: Record<OfflineFormat, string | null> = { webm: null, mp4: null, png: 'png' };
+  const res: Record<OfflineFormat, string | null> = { webm: null, mp4: null, png: 'png', gif: 'gif' };
   if (typeof VideoEncoder === 'undefined') return res;
   const { getFirstEncodableVideoCodec } = await import('./encode');
   for (const f of ['webm', 'mp4'] as const) {
@@ -370,6 +374,8 @@ export class Stage {
   private view: View = { cam: [0, 0, 0], fwd: [0, 0, -1] };
   private rec: { r: MediaRecorder; info: Recording; stream: MediaStream; timer: number } | null = null;
   private offline = false;
+  /** offline render with film grain switched off (GIF) */
+  private noGrain = false;
   private gpuOk = false;
   /** called when a recording stops on its own (loop finished / time limit) */
   onRecordingEnd?: () => void;
@@ -722,7 +728,7 @@ export class Stage {
     }
     this.syncColliders();
     this.syncDomains();
-    this.film.uniforms.uGrain.value = this.O('grain');
+    this.film.uniforms.uGrain.value = this.noGrain ? 0 : this.O('grain');
     this.film.uniforms.uVig.value = this.O('vignette');
     this.film.uniforms.uAb.value = this.O('aberration');
   }
@@ -856,6 +862,8 @@ export class Stage {
     const fps = Math.max(1, Math.min(120, Math.round(o.fps)));
     const total = Math.max(1, Math.round(o.duration * fps));
     const pngs: ZipEntry[] = [];
+    let gif: import('./encode').GifWriter | null = null;
+    let grab: CanvasRenderingContext2D | null = null;
     let output: import('./encode').Output | null = null;
     let source: import('./encode').CanvasSource | null = null;
     let codec: string | undefined;
@@ -869,7 +877,15 @@ export class Stage {
       this.camera.updateProjectionMatrix();
       this.film.uniforms.uRes.value.set(w, h);
 
-      if (o.format !== 'png') {
+      this.noGrain = o.grain === false;
+      if (o.format === 'gif') {
+        const mb = await import('./encode');
+        gif = new mb.GifWriter(w, h, fps, { dither: o.dither ?? 0 });
+        const c2 = document.createElement('canvas');
+        c2.width = w; c2.height = h;
+        grab = c2.getContext('2d', { willReadFrequently: true });
+        if (!grab) throw new Error('2D canvas unavailable');
+      } else if (o.format !== 'png') {
         const mb = await import('./encode');
         codec = (await mb.getFirstEncodableVideoCodec(VIDEO_CODECS[o.format], { width: w, height: h })) ?? undefined;
         if (!codec) throw new Error(`This browser cannot encode ${o.format.toUpperCase()} at ${w}×${h}`);
@@ -907,7 +923,10 @@ export class Stage {
         this.draw(i * dt);
         // capture synchronously, right after rendering (drawing buffer is not preserved)
         if (source) await source.add(i * dt, dt);
-        else {
+        else if (gif && grab) {
+          grab.drawImage(canvas, 0, 0, w, h);
+          gif.add(grab.getImageData(0, 0, w, h).data);
+        } else {
           const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
           if (!blob) throw new Error('PNG encoding failed');
           pngs.push({ name: `frame_${String(i).padStart(5, '0')}.png`, data: new Uint8Array(await blob.arrayBuffer()) });
@@ -916,6 +935,7 @@ export class Stage {
         if (i % 2 === 1) await new Promise((r) => setTimeout(r, 0)); // keep the UI responsive
       }
 
+      if (gif) return { blob: new Blob([gif.finish() as BlobPart], { type: 'image/gif' }), ext: 'gif', frames: total, codec: 'gif' };
       if (output) {
         await output.finalize();
         const buf = (output.target as import('./encode').BufferTarget).buffer!;
@@ -926,6 +946,7 @@ export class Stage {
       if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
       throw e;
     } finally {
+      this.noGrain = false;
       this.ev.asyncSdf = !this.still;
       this.renderer.setPixelRatio(prevPR);
       this.composer.setPixelRatio(prevPR);
