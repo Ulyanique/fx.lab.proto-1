@@ -1,17 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
-import { defaultParams } from './engine/defs';
+import { assertGraphLike, defaultParams } from './engine/defs';
 import { PRESETS, clone } from './engine/presets';
+import { PresetMenu } from './ui/PresetMenu';
 import type { Graph } from './engine/types';
-import { useStore } from './store';
+import { hasHistory, useStore } from './store';
+import { exportPlayerHtml } from './utils/htmlExport';
 import { NodeEditor } from './ui/NodeEditor';
+import { Timeline } from './ui/Timeline';
 import { Viewport } from './ui/Viewport';
 
-function download(name: string, text: string) {
+function download(name: string, data: string | Blob) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.href = URL.createObjectURL(typeof data === 'string' ? new Blob([data], { type: 'application/json' }) : data);
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/** Parse user-supplied text into a graph, with a readable error. */
+function parseGraph(text: string): Graph {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error('Invalid JSON'); }
+  assertGraphLike(raw);
+  return raw as Graph;
 }
 
 function JsonModal({ onClose }: { onClose: () => void }) {
@@ -28,10 +39,10 @@ function JsonModal({ onClose }: { onClose: () => void }) {
           <button
             onClick={() => {
               try {
-                useStore.getState().loadGraph(JSON.parse(text));
+                useStore.getState().loadGraph(parseGraph(text));
                 onClose();
               } catch (e) {
-                setErr('invalid JSON');
+                setErr((e as Error).message);
               }
             }}
           >APPLY</button>
@@ -55,6 +66,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); useStore.getState().saveToLibrary(); return; }
       if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(t.tagName)) return;
       if (e.code === 'Space') { e.preventDefault(); const s = useStore.getState(); s.setPlaying(!s.playing); }
     };
@@ -75,36 +87,34 @@ export default function App() {
     window.addEventListener('pointerup', up);
   };
 
-  const saved = Object.keys(library);
+  const libKey = graph.name.trim() || 'Untitled';
+  const canUndo = useStore((s) => hasHistory(s.past, s.graph));
+  const canRedo = useStore((s) => hasHistory(s.future, s.graph));
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#070707] text-[#bdbdbd]">
       <header className="fx-top">
         <span className="fx-logo">FXLAB</span>
-        <input className="fx-name" value={graph.name} spellCheck={false} onChange={(e) => useStore.getState().rename(e.target.value)} />
-        <select
-          className="fx-presets"
-          value=""
-          onChange={(e) => {
-            const v = e.target.value;
-            if (PRESETS[v]) load(PRESETS[v]);
-            else if (library[v]) load(library[v]);
-          }}
-        >
-          <option value="">PRESETS</option>
-          <optgroup label="Built-in">
-            {Object.keys(PRESETS).map((k) => <option key={k} value={k}>{k}</option>)}
-          </optgroup>
-          {saved.length > 0 && (
-            <optgroup label="Saved">
-              {saved.map((k) => <option key={k} value={k}>{k}</option>)}
-            </optgroup>
-          )}
-        </select>
+        <input
+          className="fx-name" value={graph.name} spellCheck={false}
+          onFocus={() => useStore.getState().snapshot()}
+          onChange={(e) => useStore.getState().rename(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') e.currentTarget.blur(); }}
+        />
+        <PresetMenu presets={PRESETS} library={library} onPick={load} />
         <button onClick={() => load({ version: 1, name: 'Untitled', links: [], nodes: [{ id: 'out', type: 'output', x: 0, y: 0, params: defaultParams('output') }] })}>NEW</button>
-        <button onClick={() => useStore.getState().saveToLibrary()}>SAVE</button>
-        {library[graph.name] && <button onClick={() => useStore.getState().deleteFromLibrary(graph.name)}>DEL</button>}
+        <button title="Save to library (Ctrl/⌘+S)" onClick={() => useStore.getState().saveToLibrary()}>SAVE</button>
+        {library[libKey] && (
+          <button onClick={() => { if (confirm(`Delete "${libKey}" from library?`)) useStore.getState().deleteFromLibrary(libKey); }}>DEL</button>
+        )}
         <button onClick={() => download((graph.name || 'effect') + '.fx.json', JSON.stringify(graph, null, 1))}>EXPORT</button>
+        <button
+          title="Standalone HTML page: player + this effect in one file, opens from disk (see README › Player)"
+          onClick={async () => {
+            try { download((graph.name || 'effect') + '.html', await exportPlayerHtml(graph)); }
+            catch (err) { alert('HTML export failed: ' + (err as Error).message); }
+          }}
+        >HTML</button>
         <button onClick={() => file.current?.click()}>IMPORT</button>
         <button onClick={() => setJson(true)}>JSON</button>
         <input
@@ -113,17 +123,19 @@ export default function App() {
             const f = e.target.files?.[0];
             e.target.value = '';
             if (!f) return;
-            try { useStore.getState().loadGraph(JSON.parse(await f.text())); } catch { alert('Invalid effect file'); }
+            try { useStore.getState().loadGraph(parseGraph(await f.text())); } catch (err) { alert('Invalid effect file: ' + (err as Error).message); }
           }}
         />
         <span className="flex-1" />
-        <button onClick={() => useStore.getState().undo()}>UNDO</button>
+        <button title="Undo (Ctrl/⌘+Z)" disabled={!canUndo} onClick={() => useStore.getState().undo()}>UNDO</button>
+        <button title="Redo (Ctrl/⌘+Shift+Z)" disabled={!canRedo} onClick={() => useStore.getState().redo()}>REDO</button>
         <button onClick={() => useStore.getState().setPlaying(!playing)}>{playing ? 'PAUSE' : 'PLAY'}</button>
         <button onClick={() => useStore.getState().restart()}>RESTART</button>
       </header>
       <div ref={main} className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <div className="fx-vp h-[45%] w-full md:h-full md:w-[var(--vw)]" style={{ ['--vw' as string]: split + '%' }}>
-          <Viewport />
+        <div className="fx-vp flex h-[55%] w-full flex-col md:h-full md:w-[var(--vw)]" style={{ ['--vw' as string]: split + '%' }}>
+          <div className="relative min-h-0 flex-1"><Viewport /></div>
+          <Timeline />
         </div>
         <div className="fx-split hidden md:block" onPointerDown={startSplit} />
         <div className="relative flex min-h-0 min-w-0 flex-1">

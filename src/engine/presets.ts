@@ -44,7 +44,7 @@ const smokeRender = (o: P = {}): P => ({
   erode: 0.55, detail: 1.1, warp: 0.6, scale: 1, lit: 1, emissive: 0, soft: 0.3, order: 0, ...o,
 });
 const fireRender = (o: P = {}): P => ({
-  type: 'Fire', ramp: FIRE, rampSrc: 'Heat', intensity: 0.9, hdr: 0.8, opacity: 1, additive: 0.9, fadeIn: 0.08, fadeOut: 0.55,
+  type: 'Fire', ramp: FIRE, rampSrc: 'Blackbody', kelvin: 1800, haze: 0.6, intensity: 0.9, hdr: 0.8, opacity: 1, additive: 0.9, fadeIn: 0.08, fadeOut: 0.55,
   erode: 0.5, detail: 1.0, warp: 0.55, scale: 1, soft: 0.12, order: 3, ...o,
 });
 const sparkRender = (o: P = {}): P => ({
@@ -103,7 +103,7 @@ const explosion = build('Explosion',
       ['fb', 'buoyancy', { lift: 2.5, base: 0 }],
       ['ft', 'turbulence', { strength: 3, scale: 0.5, speed: 0.6, detail: 0.6, ageBias: 0.3 }],
       ['fs', 'size', { start: 1, end: 1.9, curve: 0.5 }],
-      ['fr', 'render', fireRender({ intensity: 0.85, hdr: 0.8, additive: 0.85, fadeIn: 0.04, erode: 0.8, detail: 1.3, warp: 0.7, soft: 0.25 })],
+      ['fr', 'render', fireRender({ kelvin: 2200, haze: 0.4, intensity: 0.85, hdr: 0.8, additive: 0.85, fadeIn: 0.04, erode: 0.8, detail: 1.3, warp: 0.7, soft: 0.25 })],
     ] },
     { y: 100, items: [
       ['be', 'emitter', { shape: 'Hemisphere', size: 0.6, py: 0.3, rate: 0, burst: 260, delay: 0.04, life: 7, lifeVar: 0.3, dirMode: 'Radial', speed: 5, speedVar: 0.6, spread: 20, psize: 1.5, psizeVar: 0.4, temp: 0.9, tempVar: 0.2, cooling: 0.8, spin: 0.15, max: 1200, seed: 7 }],
@@ -169,7 +169,7 @@ const oilFire = build('Oil Fire / Plume',
       ['fb', 'buoyancy', { lift: 4.5, base: 0.8 }],
       ['fd', 'drag', { amount: 0.8 }],
       ['fs', 'size', { start: 1, end: 0.3, curve: 0.9 }],
-      ['fr', 'render', fireRender({ intensity: 0.7, hdr: 0.7, additive: 0.9, fadeIn: 0.1, soft: 0.1 })],
+      ['fr', 'render', fireRender({ kelvin: 1600, haze: 1, intensity: 0.7, hdr: 0.7, additive: 0.9, fadeIn: 0.1, soft: 0.1 })],
     ] },
     { y: 50, items: [
       ['pe', 'emitter', { shape: 'Disc', size: 0.35, py: 0.9, rate: 55, life: 9, lifeVar: 0.3, speed: 2.2, speedVar: 0.3, spread: 8, psize: 0.8, psizeVar: 0.35, temp: 0.5, cooling: 0.5, spin: 0.1, max: 2500 }],
@@ -290,6 +290,69 @@ const vortex = build('Plasma Vortex',
   { loop: 0, exposure: 1, bloom: 0.5, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.05, sun: 0.1, sunColor: '#6a8cff', bgColor: '#02030a', fog: 0.03, ground: 'Grid', vignette: 0.8, grain: 0.05, aberration: 0.4 },
 );
 
+const shower = build('Spark Shower',
+  [
+    { y: 0, items: [
+      ['se', 'emitter', { shape: 'Disc', size: 0.06, py: 3.3, rate: 520, life: 2.4, lifeVar: 0.3, speed: 1.1, speedVar: 0.5, spread: 22, psize: 0.022, psizeVar: 0.5, temp: 1, tempVar: 0.2, cooling: 0.7, max: 3500, seed: 5 }],
+      ['sf', 'force', { fx: 0, fy: -9.8, fz: 0 }],
+      ['sd', 'drag', { amount: 0.15 }],
+      ['sc', 'collider', { shape: 'Sphere', py: 0.95, radius: 0.7, bounce: 0.35, friction: 0.12, color: '#8c867f' }],
+      ['sg', 'ground', { height: 0, bounce: 0.3, friction: 0.5 }],
+      ['sr', 'render', sparkRender({ intensity: 5, stretch: 0.06, fadeOut: 0.4 })],
+    ] },
+    { y: 50, items: [
+      ['ge', 'emitter', { shape: 'Point', py: 3.3, rate: 24, life: 0.45, lifeVar: 0.3, speed: 0.05, psize: 0.55, psizeVar: 0.3, temp: 1, cooling: 0, max: 60 }],
+      ['gr', 'render', { type: 'Glow', ramp: rp([0, '#ff5a0a'], [1, '#ffb347']), rampSrc: 'Age', intensity: 0.5, hdr: 0.5, additive: 1, fadeIn: 0.2, fadeOut: 0.6, soft: 0, order: 5 }],
+    ] },
+  ],
+  [
+    { id: 'nf', type: 'noise', x: 0, y: 160, params: { freq: 9, amp: 0.35, offset: 1, octaves: 2 } },
+    { id: 'mf', type: 'math', x: 230, y: 160, params: { op: 'Mul', b: 90 } },
+    { id: 'L1', type: 'light', x: 460, y: 160, params: { px: 0, py: 2.6, pz: 0.3, color: '#ff8a3a' } },
+  ],
+  [['nf', 'mf', 'a'], ['mf', 'L1', 'intensity']],
+  { loop: 0, exposure: 1.05, bloom: 0.55, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.08, sun: 0.15, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
+);
+
+// sparks pouring over a slowly turning built-in mesh collider (signed distance field, same on CPU and GPU)
+const knot = build('Molten Knot',
+  [
+    { y: 0, items: [
+      ['ke', 'emitter', { shape: 'Disc', size: 0.22, py: 3.6, rate: 900, life: 2.2, lifeVar: 0.3, speed: 0.6, speedVar: 0.5, spread: 14, psize: 0.02, psizeVar: 0.5, temp: 1, tempVar: 0.2, cooling: 0.8, max: 4000, seed: 11 }],
+      ['kf', 'force', { fx: 0, fy: -9.8, fz: 0 }],
+      ['kd', 'drag', { amount: 0.12 }],
+      ['kc', 'collider', { shape: 'Mesh', mesh: '@knot', size: 2.3, py: 1.3, rx: 62, bounce: 0.3, friction: 0.15, color: '#5f5a55' }],
+      ['kg', 'ground', { height: 0, bounce: 0.25, friction: 0.5 }],
+      ['kr', 'render', sparkRender({ intensity: 5, stretch: 0.05, fadeOut: 0.45 })],
+    ] },
+  ],
+  [
+    { id: 'kt', type: 'time', x: 690, y: 120, params: { speed: 10, offset: 0 } },
+    { id: 'L1', type: 'light', x: 460, y: 160, params: { px: 0, py: 3.2, pz: 0.6, color: '#ff8a3a', intensity: 60 } },
+  ],
+  [['kt', 'kc', 'ry']],
+  { loop: 0, exposure: 1.05, bloom: 0.55, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.1, sun: 0.25, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
+);
+
+// glowing embers poured into a glass sphere: Separation keeps them from collapsing into a point, so they fill it like a liquid
+const jar = build('Ember Jar',
+  [
+    { y: 0, items: [
+      ['je', 'emitter', { shape: 'Disc', size: 0.06, py: 1.85, rate: 400, duration: 7, life: 30, lifeVar: 0, speed: 0.3, speedVar: 0.3, spread: 8, dirMode: 'Up', psize: 0.04, psizeVar: 0.3, temp: 1, tempVar: 0.15, cooling: 0.1, max: 3000, seed: 3 }],
+      ['jf', 'force', { fx: 0, fy: -9.8, fz: 0 }],
+      ['js', 'separate', { strength: 30, density: 1, visc: 3, px: 0, py: 1.05, pz: 0, size: 2.3, res: '32', show: false }],
+      ['jd', 'drag', { amount: 0.6 }],
+      ['jc', 'collider', { shape: 'Sphere', mode: 'Inside', py: 1.05, radius: 1, bounce: 0.1, friction: 0.4, display: 'Wire', color: '#3c4652', pradius: 0.5 }],
+      ['jr', 'render', sparkRender({ intensity: 1.1, hdr: 0.4, additive: 0.6, stretch: 0.01, fadeIn: 0.05, fadeOut: 0.02 })],
+    ] },
+  ],
+  [
+    { id: 'L1', type: 'light', x: 460, y: 160, params: { px: 0, py: 1, pz: 0, color: '#ff7a2a', intensity: 20 } },
+  ],
+  [],
+  { loop: 0, exposure: 1.05, bloom: 0.6, bloomRadius: 0.5, bloomThreshold: 1, ambient: 0.1, sun: 0.2, sunAz: 30, sunEl: 35, sunColor: '#8fa8ff', bgColor: '#030405', fog: 0.03, ground: 'Concrete', vignette: 0.8, grain: 0.06, aberration: 0.25 },
+);
+
 export const PRESETS: Record<string, Graph> = {
   Campfire: campfire,
   Explosion: explosion,
@@ -297,6 +360,9 @@ export const PRESETS: Record<string, Graph> = {
   'Grinder Sparks': grinder,
   'Dust Impact': dust,
   'Plasma Vortex': vortex,
+  'Spark Shower': shower,
+  'Molten Knot': knot,
+  'Ember Jar': jar,
 };
 
 export const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x));

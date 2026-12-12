@@ -1,3 +1,6 @@
+import type { Key } from './anim';
+import type { MeshAsset } from './meshsdf';
+
 export type PortType = 'particles' | 'layer' | 'float';
 export type RampStop = { p: number; c: string };
 export type ParamValue = number | string | boolean | RampStop[];
@@ -5,7 +8,8 @@ export type ParamValue = number | string | boolean | RampStop[];
 export interface ParamDef {
   key: string;
   label: string;
-  type: 'float' | 'select' | 'bool' | 'ramp' | 'color';
+  /** 'mesh': a built-in mesh key ('@knot'…) or an id in `Graph.meshes` */
+  type: 'float' | 'select' | 'bool' | 'ramp' | 'color' | 'mesh';
   def: ParamValue;
   min?: number;
   max?: number;
@@ -33,6 +37,8 @@ export interface GNode {
   y: number;
   params: Record<string, ParamValue>;
   collapsed?: boolean;
+  /** keyframed float params (see anim.ts); a wired socket still wins over the curve */
+  anim?: Record<string, Key[]>;
 }
 
 export interface GLink {
@@ -42,9 +48,25 @@ export interface GLink {
   port: string;
 }
 
+/** Visual-only frame behind nodes: groups them (moving the frame moves contained nodes) and/or holds a note. */
+export interface GFrame {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  title: string;
+  /** optional comment text shown inside the frame */
+  text: string;
+  color: string;
+}
+
 export interface Graph {
   version: number;
   name: string;
   nodes: GNode[];
   links: GLink[];
+  frames?: GFrame[];
+  /** imported meshes used by Collider nodes, by id (see meshsdf.ts) */
+  meshes?: Record<string, MeshAsset>;
 }
