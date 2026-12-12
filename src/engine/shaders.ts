@@ -87,9 +87,12 @@ uniform sampler2D uRamp;
 uniform float uType, uRampSrc, uOpacity, uIntensity, uHdr, uAdditive;
 uniform float uFadeIn, uFadeOut, uErode, uDetail, uWarp, uScale, uLit, uEmissive, uSoft, uTime, uOrient, uScatter;
 uniform vec3 uSunDir, uSunColor, uAmb;
+uniform sampler2D tSceneDepth; // depth of the opaque scene (ground, colliders), for soft intersections
+uniform vec2 uInvRes;
+uniform float uDepthOn, uNear, uFar;
 ${VOL_LOOKUP}
-uniform vec3 uLP[3];
-uniform vec3 uLC[3];
+uniform vec3 uLP[5];
+uniform vec3 uLC[5];
 varying vec2 vUv;
 varying vec4 vData;
 varying float vTemp;
@@ -125,7 +128,7 @@ vec3 shade(vec3 nW, vec3 ps) {
   float Tms = mix(T, pow(T, 0.25), 0.45);
   float ph = phaseHG(dot(normalize(vWorld - cameraPosition), L), uScatter);
   vec3 light = uAmb * (0.6 + 0.4 * sqrt(T)) + uSunColor * Tms * mix(wr, ph, 0.5);
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     vec3 tl = uLP[i] - vWorld;
     float d2 = dot(tl, tl);
     vec3 ld = tl * inversesqrt(d2 + 1e-4);
@@ -141,7 +144,17 @@ void main() {
   float age = vData.z;
   float seed = vData.w;
   float fade = smoothstep(0.0, max(uFadeIn, 0.001), age) * (1.0 - smoothstep(1.0 - uFadeOut, 1.0, age));
-  float gf = uSoft > 0.001 ? smoothstep(0.0, uSoft, vWorld.y) : 1.0;
+  // soft particles, over uSoft metres: the ground plane analytically (exact at any angle), solid colliders through
+  // their depth buffer (view-depth gap between the billboard and the surface behind it)
+  float gf = 1.0;
+  if (uSoft > 0.001) {
+    gf = smoothstep(0.0, uSoft, vWorld.y);
+    if (uDepthOn > 0.5) {
+      float zd = texture2D(tSceneDepth, gl_FragCoord.xy * uInvRes).x;
+      float sceneDist = uNear * uFar / (uFar - zd * (uFar - uNear));
+      gf *= smoothstep(0.0, uSoft, sceneDist - vDepth);
+    }
+  }
   float nf = smoothstep(0.1, 0.9, vDepth);
   float vis = fade * gf * nf * uOpacity;
   float ty = floor(uType + 0.5);

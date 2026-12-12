@@ -14,6 +14,7 @@ import { PARTICLE_FRAG, PARTICLE_VERT, PARTICLE_VERT_GPU, FILM_FRAG, FILM_VERT, 
 import { GpuSim, gpuSimSupported } from './gpusim';
 import { GpuSorter } from './gpusort';
 import { blackbodyRamp } from './blackbody';
+import { LUMA, emissionOf, type Emission } from './emission';
 import { VOL_SPLAT_FRAG, VolumeShadow, receiveVolumeShadow, type VolBounds } from './volshadow';
 import { SimClient, type SimFrame } from './simclient';
 import { MAX_ADVANCE, MAX_LIGHTS, OFF_DATA, OFF_POS, OFF_TEMP, OFF_VEL, STRIDE, SimCore, compileGraph, graphSig, type LayerSpec, type View } from './simcore';
@@ -98,10 +99,11 @@ export interface Recording {
   done: Promise<Blob>;
 }
 
-function buildRamp(stops: RampStop[]): Uint16Array {
+/** colour ramp as 256 RGBA floats (linear) */
+function buildRamp(stops: RampStop[]): Float32Array {
   const s = [...stops].sort((a, b) => a.p - b.p).map((x) => ({ p: x.p, c: new THREE.Color(x.c) }));
   if (!s.length) s.push({ p: 0, c: new THREE.Color(0xffffff) });
-  const out = new Uint16Array(256 * 4);
+  const out = new Float32Array(256 * 4);
   const tmp = new THREE.Color();
   for (let i = 0; i < 256; i++) {
     const u = i / 255;
@@ -110,14 +112,15 @@ function buildRamp(stops: RampStop[]): Uint16Array {
     const a = s[k], b = s[Math.min(k + 1, s.length - 1)];
     const t = b.p > a.p ? Math.min(1, Math.max(0, (u - a.p) / (b.p - a.p))) : 0;
     tmp.copy(a.c).lerp(b.c, t);
-    out[i * 4] = THREE.DataUtils.toHalfFloat(tmp.r);
-    out[i * 4 + 1] = THREE.DataUtils.toHalfFloat(tmp.g);
-    out[i * 4 + 2] = THREE.DataUtils.toHalfFloat(tmp.b);
-    out[i * 4 + 3] = THREE.DataUtils.toHalfFloat(1);
+    out[i * 4] = tmp.r; out[i * 4 + 1] = tmp.g; out[i * 4 + 2] = tmp.b; out[i * 4 + 3] = 1;
   }
   return out;
 }
 
+/** Point lights: Light nodes take the first MAX_LIGHTS slots, layers with Emit Light fill the rest. */
+export const LIGHT_SLOTS = 5;
+/** Emit Light scale: Emit Light 1 on the Campfire's flames ≈ its hand-placed Light node (intensity ~70) */
+const EMIT_K = 8.5;
 const toHalf = (f: Float32Array) => Uint16Array.from(f, (v) => THREE.DataUtils.toHalfFloat(v));
 
 const TONE_MAPS: Record<string, THREE.ToneMapping> = {
@@ -150,6 +153,8 @@ class Layer {
   hazes = false;
   rampTex: THREE.DataTexture;
   rampKey = '';
+  /** the same ramp on the CPU (for Emit Light) */
+  rampF: Float32Array = new Float32Array(4).fill(1);
   n = 0;
   private ib: THREE.InstancedInterleavedBuffer;
   readonly id: string;
@@ -300,7 +305,8 @@ class Layer {
     const key = bb ? 'bb' + kelvin : JSON.stringify(ramp);
     if (key !== this.rampKey) {
       this.rampKey = key;
-      this.rampTex.image.data = (bb ? toHalf(blackbodyRamp(kelvin)) : buildRamp(Array.isArray(ramp) ? ramp : [])) as any;
+      this.rampF = bb ? blackbodyRamp(kelvin) : buildRamp(Array.isArray(ramp) ? ramp : []);
+      this.rampTex.image.data = toHalf(this.rampF) as any;
       this.rampTex.needsUpdate = true;
     }
   }
@@ -344,6 +350,31 @@ class Layer {
     this.sorter.sort(renderer, p, v, cam, fwd);
     u.tOrder.value = this.sorter.texture;
     u.uSortW.value = this.sorter.side;
+  }
+
+  /**
+   * Light this layer gives off (Emit Light > 0): a point light at the brightness-weighted centre of the particles.
+   * Each particle radiates what it shows — its area (size²) × the ramp colour at its heat (Blackbody: Planck
+   * luminance) × Core Boost × fade — so the light dims, reddens and flickers exactly with the visible fire.
+   * GPU layers (state on the GPU) use their emitter and live count.
+   */
+  emission(ev: Evaluator): Emission | null {
+    const id = this.id, k = ev.num(id, 'emitLight');
+    const type = ev.str(id, 'type');
+    if (!(k > 0) || this.n === 0 || !['Fire', 'Spark', 'Glow', 'Flash'].includes(type)) return null;
+    const R = this.rampF, nR = R.length / 4, byHeat = ev.str(id, 'rampSrc') !== 'Age';
+    const fi = Math.max(ev.num(id, 'fadeIn'), 1e-3), fo = ev.num(id, 'fadeOut');
+    const I = ev.num(id, 'intensity') * ev.num(id, 'opacity'), hdr = ev.num(id, 'hdr');
+    const col = (u: number) => Math.min(nR - 1, Math.max(0, Math.round(u * (nR - 1)))) * 4;
+    if (this.gpu) {
+      const e = this.gpu.spec.chain[0].id, heat = Math.min(1, ev.num(e, 'temp')), s = ev.num(e, 'psize');
+      const o = col(byHeat ? heat * 0.7 : 0.4), w = this.n * s * s * 0.5 * (1 + hdr * heat * 0.7);
+      return { x: ev.num(e, 'px'), y: ev.num(e, 'py') + s, z: ev.num(e, 'pz'), r: R[o], g: R[o + 1], b: R[o + 2], power: w * k * I * EMIT_K * LUMA(R[o], R[o + 1], R[o + 2]) };
+    }
+    const e = emissionOf(this.ib.array as Float32Array, this.n, R, { fadeIn: fi, fadeOut: fo, hdr, byHeat });
+    if (!e) return null;
+    e.power *= k * I * EMIT_K;
+    return e;
   }
 
   /**
@@ -460,6 +491,9 @@ export class Stage {
   private hazeScene = new THREE.Scene();
   private hazeRT = new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: false });
   private hazePass: ShaderPass;
+  /** opaque-scene depth for soft particles (half res); particles live on layer 1 so this camera skips them */
+  private depthRT = new THREE.WebGLRenderTarget(2, 2, { depthTexture: new THREE.DepthTexture(2, 2), depthBuffer: true, generateMipmaps: false });
+  private depthCam = new THREE.PerspectiveCamera();
   private volBox: VolBounds = { min: new THREE.Vector3(), max: new THREE.Vector3() };
   /** visible Collider nodes (display ≠ Hidden), by node id */
   private colliders = new Map<string, THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>>();
@@ -525,7 +559,7 @@ export class Stage {
     this.hemi = new THREE.HemisphereLight('#8fa6d0', '#202020', 0.5);
     this.sunL = new THREE.DirectionalLight('#a9bcff', 1);
     this.scene.add(this.hemi, this.sunL);
-    for (let i = 0; i < MAX_LIGHTS; i++) {
+    for (let i = 0; i < LIGHT_SLOTS; i++) {
       const p = new THREE.PointLight('#ff9a45', 0, 0, 2);
       this.pts.push(p);
       this.scene.add(p);
@@ -551,10 +585,16 @@ export class Stage {
       uSunDir: { value: new THREE.Vector3(0, 1, 0) },
       uSunColor: { value: new THREE.Vector3() },
       uAmb: { value: new THREE.Vector3() },
-      uLP: { value: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()] },
-      uLC: { value: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()] },
+      uLP: { value: Array.from({ length: LIGHT_SLOTS }, () => new THREE.Vector3()) },
+      uLC: { value: Array.from({ length: LIGHT_SLOTS }, () => new THREE.Vector3()) },
       ...this.vol.uniforms,
+      tSceneDepth: { value: this.depthRT.depthTexture },
+      uInvRes: { value: new THREE.Vector2(1, 1) },
+      uDepthOn: { value: 0 },
+      uNear: { value: 0.05 },
+      uFar: { value: 400 },
     };
+    this.camera.layers.enable(1);
     receiveVolumeShadow(this.groundMat, this.vol.uniforms);
 
     const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 });
@@ -751,6 +791,7 @@ export class Stage {
         L = new Layer(spec, this.shared, this.renderer);
         this.vol.scene.add(L.volMesh);
         this.hazeScene.add(L.hazeMesh);
+        L.mesh.layers.set(1);
         L.gpu?.startAt(this.t); // like new CPU layers: start empty at the current time
         this.layers.set(spec.id, L);
         this.scene.add(L.mesh);
@@ -811,8 +852,8 @@ export class Stage {
     (this.shared.uAmb.value as THREE.Vector3).set(0.55 * amb, 0.65 * amb, 0.85 * amb);
 
     const LP = this.shared.uLP.value as THREE.Vector3[], LC = this.shared.uLC.value as THREE.Vector3[];
-    for (let i = 0; i < MAX_LIGHTS; i++) {
-      const id = this.lightIds[i];
+    for (let i = 0; i < LIGHT_SLOTS; i++) {
+      const id = i < MAX_LIGHTS ? this.lightIds[i] : undefined;
       if (id) {
         const I = Math.max(0, this.ev.num(id, 'intensity'));
         const c = new THREE.Color(this.ev.str(id, 'color'));
@@ -957,8 +998,10 @@ export class Stage {
     }
     this.rt.total = total;
     for (const n of ev.graph.nodes) if (DEFS[n.type]?.cat === 'Value') this.rt.values.set(n.id, ev.value(n.id));
+    this.applyEmission();
     this.renderVolumeShadow();
     this.renderHaze();
+    this.renderSceneDepth();
     this.film.uniforms.uTime.value = filmTime;
     this.composer.render();
   }
@@ -983,6 +1026,51 @@ export class Stage {
       b.min.y = Math.min(b.min.y, 0);
     }
     this.vol.render(this.renderer, this.shared.uSunDir.value as THREE.Vector3, any ? b : null);
+  }
+
+  /** Layers with Emit Light take the point-light slots left free by Light nodes (brightest first). */
+  private applyEmission() {
+    const free = LIGHT_SLOTS - Math.min(this.lightIds.length, MAX_LIGHTS);
+    if (free <= 0) return;
+    const em: Emission[] = [];
+    for (const L of this.layers.values()) { const e = L.emission(this.ev); if (e && e.power > 0) em.push(e); }
+    em.sort((a, b) => b.power - a.power);
+    const LP = this.shared.uLP.value as THREE.Vector3[], LC = this.shared.uLC.value as THREE.Vector3[];
+    for (let j = 0; j < Math.min(free, em.length); j++) {
+      const e = em[j], i = LIGHT_SLOTS - free + j;
+      const l = Math.max(e.r, e.g, e.b, 1e-6); // colour normalised; power carries the brightness
+      this.pts[i].position.set(e.x, e.y, e.z);
+      this.pts[i].color.setRGB(e.r / l, e.g / l, e.b / l, THREE.LinearSRGBColorSpace);
+      this.pts[i].intensity = e.power * 0.35;
+      LP[i].set(e.x, e.y, e.z);
+      LC[i].set(e.r / l, e.g / l, e.b / l).multiplyScalar(e.power * 0.03);
+    }
+  }
+
+  /** Depth of the solid colliders for soft particles (the ground is faded analytically) — only when needed. */
+  private renderSceneDepth() {
+    const u = this.shared;
+    let soft = false;
+    for (const L of this.layers.values()) soft ||= L.n > 0 && (L.mat.uniforms.uSoft.value as number) > 0.001;
+    let opaque = false;
+    for (const m of this.colliders.values()) opaque ||= m.visible && !m.material.transparent;
+    const on = soft && opaque;
+    u.uDepthOn.value = on ? 1 : 0;
+    if (!on) return;
+    const r = this.renderer, s = r.getDrawingBufferSize(this.hazeSize);
+    const w = Math.max(1, s.x >> 1), h = Math.max(1, s.y >> 1);
+    if (this.depthRT.width !== w || this.depthRT.height !== h) this.depthRT.setSize(w, h);
+    (u.uInvRes.value as THREE.Vector2).set(1 / Math.max(1, s.x), 1 / Math.max(1, s.y));
+    u.uNear.value = this.camera.near;
+    u.uFar.value = this.camera.far;
+    this.depthCam.copy(this.camera);
+    this.depthCam.layers.set(0);
+    const prev = r.getRenderTarget(), gv = this.ground.visible;
+    this.ground.visible = false;
+    r.setRenderTarget(this.depthRT);
+    r.render(this.scene, this.depthCam);
+    r.setRenderTarget(prev);
+    this.ground.visible = gv;
   }
 
   /** Heat haze: splat refraction offsets of hot layers into a half-res buffer; the composite pass is on only then. */
@@ -1163,6 +1251,7 @@ export class Stage {
     this.layers.forEach((l) => l.dispose());
     this.vol.dispose();
     this.hazeRT.dispose();
+    this.depthRT.dispose();
     this.colliders.forEach((m) => m.material.dispose());
     this.domainGeo.dispose();
     this.domainMat.dispose();
