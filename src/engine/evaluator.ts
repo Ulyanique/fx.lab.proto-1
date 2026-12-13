@@ -1,5 +1,7 @@
 import { DEFS, defaultParams } from './defs';
 import { perlin } from './noise';
+import { sampleCurve } from './anim';
+import { meshSdf, meshSdfAsync, type Sdf } from './meshsdf';
 import type { GNode, Graph, ParamValue } from './types';
 
 /** Evaluates node parameters (incl. values wired into param sockets) at the current time. */
@@ -46,8 +48,39 @@ export class Evaluator {
   num(id: string, key: string): number {
     const from = this.inLink.get(id + '|' + key);
     if (from) return this.value(from);
+    const n = this.byId.get(id);
+    const keys = n?.anim?.[key];
+    if (n && keys && keys.length) {
+      // manual tangents can overshoot the keys: keep the value inside the param's range
+      const [lo, hi] = this.range(n.type, key);
+      return Math.max(lo, Math.min(hi, sampleCurve(keys, this.t)));
+    }
     const v = this.param(id, key);
     return typeof v === 'number' ? v : Number(v) || 0;
+  }
+
+  private ranges = new Map<string, [number, number]>();
+  private range(type: string, key: string): [number, number] {
+    const k = type + '|' + key;
+    let r = this.ranges.get(k);
+    if (!r) {
+      const p = DEFS[type]?.params.find((q) => q.key === key);
+      r = [p?.min ?? -Infinity, p?.max ?? Infinity];
+      this.ranges.set(k, r);
+    }
+    return r;
+  }
+
+  /**
+   * Non-blocking SDF lookups (the live viewport): a mesh that isn't baked yet reads as missing until its
+   * background bake lands. Off by default — simulations that must be exact (worker, offline, stills) bake inline.
+   */
+  asyncSdf = false;
+
+  /** Baked SDF of a Collider's mesh (cached per thread), or null if its mesh is missing (or still baking, see asyncSdf). */
+  sdf(id: string): Sdf | null {
+    const key = this.str(id, 'mesh'), res = parseInt(this.str(id, 'res'), 10) || 48;
+    return this.asyncSdf ? meshSdfAsync(this.graph, key, res) : meshSdf(this.graph, key, res);
   }
 
   str(id: string, key: string): string {

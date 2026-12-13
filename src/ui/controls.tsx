@@ -1,10 +1,16 @@
 import { useRef, useState } from 'react';
 import type { ParamDef, RampStop } from '../engine/types';
+import { BUILTIN_MESHES, isBuiltinMesh } from '../engine/meshsdf';
+import { MESH_ACCEPT } from './meshImport';
 
 const decimals = (step: number) => Math.min(4, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
 
-export function NumField({ def, value, onChange, onStart, linked }: {
+export type KeyState = 'none' | 'anim' | 'key';
+
+export function NumField({ def, value, onChange, onStart, linked, keyState, onKey }: {
   def: ParamDef; value: number; onChange: (v: number) => void; onStart: () => void; linked: boolean;
+  /** keyframe diamond: none = static, anim = animated, key = a key sits at the current time */
+  keyState?: KeyState; onKey?: (e: React.MouseEvent) => void;
 }) {
   const [edit, setEdit] = useState(false);
   const st = useRef<{ x: number; v: number; moved: boolean } | null>(null);
@@ -44,6 +50,14 @@ export function NumField({ def, value, onChange, onStart, linked }: {
       }}
     >
       {!linked && <div className="fx-fill" style={{ width: pct + '%' }} />}
+      {onKey && !linked && (
+        <button
+          className={'fx-key ' + (keyState ?? 'none')}
+          title={keyState === 'key' ? 'Remove the key at the current time' : keyState === 'anim' ? 'Add a key at the current time (shown in the timeline)' : 'Animate: add a key at the current time'}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); onKey(e); }}
+        />
+      )}
       <span className="fx-lbl">{def.label}</span>
       {edit ? (
         <input
@@ -63,7 +77,7 @@ export function NumField({ def, value, onChange, onStart, linked }: {
           }}
         />
       ) : (
-        <span className="fx-val">{linked ? 'linked' : value.toFixed(dec)}</span>
+        <span className={'fx-val' + (keyState && keyState !== 'none' && !linked ? ' anim' : '')}>{linked ? 'linked' : value.toFixed(dec)}</span>
       )}
     </div>
   );
@@ -175,6 +189,35 @@ export function RampField({ def, stops, onChange, onStart }: { def: ParamDef; st
           >×</button>
         </div>
       )}
+    </div>
+  );
+}
+
+/** Collider mesh picker: built-ins + meshes imported into this effect, and an import button. */
+export function MeshField({ def, value, meshes, onChange, onStart, onImport }: {
+  def: ParamDef; value: string; meshes: { id: string; name: string }[];
+  onChange: (v: string) => void; onStart: () => void; onImport: (f: File) => void;
+}) {
+  const file = useRef<HTMLInputElement>(null);
+  const known = isBuiltinMesh(value) || meshes.some((m) => m.id === value);
+  return (
+    <div className="fx-row" onPointerDown={(e) => e.stopPropagation()}>
+      <span className="fx-lbl">{def.label}</span>
+      <span className="fx-meshrow">
+        <select className="fx-sel" value={value} onChange={(e) => { onStart(); onChange(e.target.value); }} title="Collision mesh">
+          <optgroup label="Built-in">
+            {Object.entries(BUILTIN_MESHES).map(([k, n]) => <option key={k} value={k}>{n}</option>)}
+          </optgroup>
+          {meshes.length > 0 && (
+            <optgroup label="Imported">
+              {meshes.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </optgroup>
+          )}
+          {!known && <option value={value}>(missing)</option>}
+        </select>
+        <button className="fx-meshbtn" title="Import a mesh (.obj, .stl, .glb, .gltf) — simplified to 20k triangles" onClick={() => file.current?.click()}>⤒</button>
+        <input ref={file} type="file" accept={MESH_ACCEPT} hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onImport(f); }} />
+      </span>
     </div>
   );
 }

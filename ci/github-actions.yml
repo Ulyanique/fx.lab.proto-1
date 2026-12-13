@@ -1,0 +1,39 @@
+# Template: move this file to .github/workflows/ci.yml to enable CI
+# (the automation account that opened this PR lacks the `workflows` permission).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx vite build
+      - run: npx vite build --config vite.player.config.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fxlab-build
+          path: dist/index.html
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fxlab-player
+          path: dist-player/
+          if-no-files-found: error
