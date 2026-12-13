@@ -227,7 +227,7 @@ class Layer {
       fragmentShader: VOL_SPLAT_FRAG,
       // the same uniform objects as the visible material, so both always agree (no sorting needed: additive)
       uniforms: {
-        ...pick('uNoise', 'uVolMat', 'uVolRange', 'uType', 'uOpacity', 'uFadeIn', 'uFadeOut', 'uErode', 'uDetail', 'uScale', 'uSoft', 'uOrient', 'uStretch', 'uGrow'),
+        ...pick('uNoise', 'uSplatView', 'uSplatNear', 'uSplatRange', 'uType', 'uOpacity', 'uFadeIn', 'uFadeOut', 'uErode', 'uDetail', 'uScale', 'uSoft', 'uOrient', 'uStretch', 'uGrow'),
         ...(this.gpu ? { ...pick('tPos', 'tVel', 'tAttr', 'tOrder', 'uTexW', 'uSOL'), uSortW: f(0) } : {}),
         uShadow: f(1),
       },
@@ -588,6 +588,7 @@ export class Stage {
       uLP: { value: Array.from({ length: LIGHT_SLOTS }, () => new THREE.Vector3()) },
       uLC: { value: Array.from({ length: LIGHT_SLOTS }, () => new THREE.Vector3()) },
       ...this.vol.uniforms,
+      ...this.vol.splat,
       tSceneDepth: { value: this.depthRT.depthTexture },
       uInvRes: { value: new THREE.Vector2(1, 1) },
       uDepthOn: { value: 0 },
@@ -1013,11 +1014,18 @@ export class Stage {
     b.max.set(-Infinity, -Infinity, -Infinity);
     let any = false;
     for (const L of this.layers.values()) if (L.casts) { L.growBounds(b, this.ev); any = true; }
-    any &&= b.min.x <= b.max.x && this.O('sun') > 0;
+    any &&= b.min.x <= b.max.x;
     if (any) {
       // keep the map's footprint sane when a few particles fly far away
       const c = b.min.clone().add(b.max).multiplyScalar(0.5);
       b.min.max(c.clone().subScalar(30)); b.max.min(c.clone().addScalar(30));
+    }
+    // point lights: the brightest slots get a perspective map over the casters themselves
+    const lit: [number, THREE.Vector3][] = this.pts.map((p, i) => [i, p] as const).filter(([, p]) => p.intensity > 0)
+      .sort((x, y) => y[1].intensity - x[1].intensity).map(([i, p]) => [i, p.position.clone()]);
+    this.vol.renderPoints(this.renderer, lit, any ? { min: b.min.clone(), max: b.max.clone() } : null);
+    any &&= this.O('sun') > 0;
+    if (any) {
       // include the ground under the casters and where their shadow falls (top corners projected along the sun)
       const L = this.shared.uSunDir.value as THREE.Vector3, k = Math.min(b.max.y / Math.max(L.y, 0.2), 40);
       const sx = -L.x * k, sz = -L.z * k;
@@ -1025,7 +1033,7 @@ export class Stage {
       b.min.z = Math.min(b.min.z, b.min.z + sz); b.max.z = Math.max(b.max.z, b.max.z + sz);
       b.min.y = Math.min(b.min.y, 0);
     }
-    this.vol.render(this.renderer, this.shared.uSunDir.value as THREE.Vector3, any ? b : null);
+    this.vol.renderSun(this.renderer, this.shared.uSunDir.value as THREE.Vector3, any ? b : null);
   }
 
   /** Layers with Emit Light take the point-light slots left free by Light nodes (brightest first). */

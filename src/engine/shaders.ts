@@ -133,7 +133,10 @@ vec3 shade(vec3 nW, vec3 ps) {
     float d2 = dot(tl, tl);
     vec3 ld = tl * inversesqrt(d2 + 1e-4);
     float w = clamp(dot(nW, ld) * 0.5 + 0.55, 0.0, 1.0);
-    light += uLC[i] * w / (1.0 + d2 * 0.5);
+    // through the smoke between this point and the light (point-light opacity map; 1 for lights without one),
+    // with the same soft multiple-scattering floor as the sun
+    float Tp = pointT(float(i), ps);
+    light += uLC[i] * w / (1.0 + d2 * 0.5) * mix(Tp, pow(Tp, 0.25), 0.45);
   }
   return light;
 }
